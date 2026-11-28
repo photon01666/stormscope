@@ -14,6 +14,29 @@ pub fn sounding_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect
         .sounding_point
         .or_else(|| radar_core::sites::site(&app.state.site_id).map(|s| (s.latitude, s.longitude)));
     if let Some((lat, lon)) = target {
+        // Switching sites or picking a new map point must clear any error from
+        // the previous target so the new target can load.
+        if app
+            .state
+            .sounding_requested
+            .is_some_and(|prev| prev != (lat, lon))
+        {
+            app.state.sounding_error = None;
+        }
+        if app
+            .state
+            .rap_sounding_requested
+            .is_some_and(|prev| prev != (lat, lon))
+        {
+            app.state.rap_sounding_error = None;
+        }
+        if app
+            .state
+            .observed_sounding_requested
+            .is_some_and(|prev| prev != (lat, lon))
+        {
+            app.state.observed_sounding_error = None;
+        }
         let kind = app.state.sounding_kind;
         let (loaded_matches, pending, errored) = match kind {
             crate::state::SoundingKind::Model => (
@@ -73,12 +96,12 @@ pub fn sounding_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect
         (260.0 * scale).min((screen.y - 90.0).max(180.0)),
     );
     let mut open = app.state.sounding_open;
-    let mut pick_from_map = false;
+    let mut toggle_pick = false;
     let mut clear_point = false;
     let mut refresh = false;
 
     let mut window = egui::Window::new("Sounding")
-        .id(egui::Id::new("stormscope.sounding"))
+        .id(app.window_id("stormscope.sounding"))
         .default_pos(super::centered_popup_pos(ctx, size))
         .max_width((screen.x - 16.0).max(200.0))
         .min_size(min_size);
@@ -123,7 +146,7 @@ pub fn sounding_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect
                 .on_hover_text("Click anywhere on the map to sound that point")
                 .clicked()
             {
-                pick_from_map = !picking;
+                toggle_pick = true;
             }
             if let Some((lat, lon)) = app.state.sounding_point.or(target) {
                 let source = if app.state.sounding_point.is_some() {
@@ -259,7 +282,11 @@ pub fn sounding_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect
                         hodograph_heading(ui);
                         hodograph(ui, &s, egui::vec2(220.0 * scale, 220.0 * scale));
                         ui.add_space(6.0);
-                        params(ui, &s);
+                        params_with_note(
+                            ui,
+                            &s,
+                            app.state.sounding_kind == crate::state::SoundingKind::Observed,
+                        );
                     } else {
                         ui.columns(2, |cols| {
                             cols[0].vertical(|ui| {
@@ -270,7 +297,11 @@ pub fn sounding_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect
                                 hodograph_heading(ui);
                                 hodograph(ui, &s, egui::vec2(220.0 * scale, 220.0 * scale));
                                 ui.add_space(6.0);
-                                params(ui, &s);
+                                params_with_note(
+                                    ui,
+                                    &s,
+                                    app.state.sounding_kind == crate::state::SoundingKind::Observed,
+                                );
                             });
                         });
                     }
@@ -281,10 +312,15 @@ pub fn sounding_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect
     if close_requested {
         open = false;
     }
-    if pick_from_map {
-        app.state.sounding_pick_mode = true;
-        app.state.sounding_reopen_after_pick = true;
-        app.state.sounding_open = false;
+    if toggle_pick {
+        if app.state.sounding_pick_mode {
+            app.state.sounding_pick_mode = false;
+            app.state.sounding_reopen_after_pick = false;
+        } else {
+            app.state.sounding_pick_mode = true;
+            app.state.sounding_reopen_after_pick = true;
+            open = false;
+        }
     }
     if clear_point {
         app.state.sounding_point = None;
@@ -360,13 +396,20 @@ pub(super) fn skewt(ui: &mut egui::Ui, s: &Sounding, size: egui::Vec2) {
         let lp = (pressure.ln() - pmin.ln()) / (pmax.ln() - pmin.ln());
         rect.top() + lp as f32 * rect.height()
     };
-    // Isotherm grid.
-    for t in (-40..=40).step_by(10) {
-        let x0 = rect.left() + (t as f32 - tmin) * px_per_deg;
-        p.line_segment(
-            [egui::pos2(x0, rect.top()), egui::pos2(x0, rect.bottom())],
-            egui::Stroke::new(0.5, egui::Color32::from_gray(35)),
-        );
+    let skew = |t: f64, p: f64| -> f32 {
+        rect.left() + ((t as f32 - tmin) + (1000.0 - p as f32) * 0.05) * px_per_deg
+    };
+    // Skewed isotherm grid matching the plotted temperature/dewpoint transform.
+    for t in (-90..=50).step_by(10) {
+        let tf = f64::from(t);
+        let p_bot = egui::pos2(skew(tf, pmax), py(pmax));
+        let p_top = egui::pos2(skew(tf, pmin), py(pmin));
+        let color = if t == 0 {
+            egui::Color32::from_rgb(70, 110, 160)
+        } else {
+            egui::Color32::from_gray(35)
+        };
+        p.line_segment([p_bot, p_top], egui::Stroke::new(0.5, color));
     }
     // Pressure labels.
     for &pr in &[1000.0, 850.0, 700.0, 500.0, 300.0, 200.0, 100.0] {
@@ -379,21 +422,20 @@ pub(super) fn skewt(ui: &mut egui::Ui, s: &Sounding, size: egui::Vec2) {
             egui::Color32::from_gray(120),
         );
     }
-    let skew = |t: f64, p: f64| -> f32 {
-        rect.left() + ((t as f32 - tmin) + (1000.0 - p as f32) * 0.05) * px_per_deg
-    };
-    // Temperature profile.
+    // Temperature & dewpoint profiles (skip non-finite / non-positive levels).
     let mut tpts = Vec::new();
     let mut dpts = Vec::new();
     for l in &s.levels {
-        tpts.push(egui::pos2(
-            skew(l.temp_c, l.pressure_hpa),
-            py(l.pressure_hpa),
-        ));
-        dpts.push(egui::pos2(
-            skew(l.dewpoint_c, l.pressure_hpa),
-            py(l.pressure_hpa),
-        ));
+        if !l.pressure_hpa.is_finite() || l.pressure_hpa <= 0.0 {
+            continue;
+        }
+        let y = py(l.pressure_hpa);
+        if l.temp_c.is_finite() {
+            tpts.push(egui::pos2(skew(l.temp_c, l.pressure_hpa), y));
+        }
+        if l.dewpoint_c.is_finite() {
+            dpts.push(egui::pos2(skew(l.dewpoint_c, l.pressure_hpa), y));
+        }
     }
     if tpts.len() > 1 {
         p.add(egui::Shape::line(
@@ -408,18 +450,23 @@ pub(super) fn skewt(ui: &mut egui::Ui, s: &Sounding, size: egui::Vec2) {
         ));
     }
     // LCL marker.
-    if let (Some(p_lcl), Some(z_lcl)) = (s.lcl_pressure_hpa, s.lcl_height_m) {
+    if let (Some(p_lcl), Some(z_lcl)) = (s.lcl_pressure_hpa, s.lcl_height_m)
+        && p_lcl.is_finite()
+        && p_lcl > 0.0
+    {
         let y = py(p_lcl);
         let lcl_t = s.lcl_temp_c.unwrap_or(s.surface_temp_c);
-        let x = skew(lcl_t, p_lcl);
-        p.circle_filled(egui::pos2(x, y), 3.0, egui::Color32::YELLOW);
-        p.text(
-            egui::pos2(x + 4.0, y),
-            egui::Align2::LEFT_CENTER,
-            format!("LCL {:.0}hPa", p_lcl),
-            egui::FontId::monospace(9.0),
-            egui::Color32::YELLOW,
-        );
+        if lcl_t.is_finite() {
+            let x = skew(lcl_t, p_lcl);
+            p.circle_filled(egui::pos2(x, y), 3.0, egui::Color32::YELLOW);
+            p.text(
+                egui::pos2(x + 4.0, y),
+                egui::Align2::LEFT_CENTER,
+                format!("LCL {:.0}hPa", p_lcl),
+                egui::FontId::monospace(9.0),
+                egui::Color32::YELLOW,
+            );
+        }
         let _ = z_lcl;
     }
 }
@@ -454,6 +501,9 @@ pub(super) fn hodograph(ui: &mut egui::Ui, s: &Sounding, size: egui::Vec2) {
     }
     let mut pts = Vec::new();
     for l in &s.levels {
+        if !l.u_ms.is_finite() || !l.v_ms.is_finite() {
+            continue;
+        }
         let x = center.x + l.u_ms as f32 * scale;
         let y = center.y - l.v_ms as f32 * scale;
         pts.push(egui::pos2(x, y));
@@ -465,7 +515,7 @@ pub(super) fn hodograph(ui: &mut egui::Ui, s: &Sounding, size: egui::Vec2) {
         ));
     }
     for (i, pt) in pts.iter().enumerate() {
-        let col = if i < s.levels.len() / 2 {
+        let col = if i < pts.len() / 2 {
             egui::Color32::from_rgb(120, 220, 120)
         } else {
             egui::Color32::from_rgb(220, 120, 120)
@@ -501,6 +551,10 @@ fn potential_bar(ui: &mut egui::Ui, name: &str, score: f64) {
 }
 
 pub(super) fn params(ui: &mut egui::Ui, s: &Sounding) {
+    params_with_note(ui, s, false);
+}
+
+fn params_with_note(ui: &mut egui::Ui, s: &Sounding, observed: bool) {
     ui.label(egui::RichText::new("Environment potential").strong())
         .on_hover_text(
             "A heuristic 0–100 favorability score, not an official forecast or \n\
@@ -595,9 +649,13 @@ pub(super) fn params(ui: &mut egui::Ui, s: &Sounding) {
             }
         });
     ui.label(
-        egui::RichText::new("Approximate model profile; not an observed sounding.")
-            .weak()
-            .small(),
+        egui::RichText::new(if observed {
+            "Observed radiosonde launch (nearest upper-air station)."
+        } else {
+            "Approximate model profile; not an observed sounding."
+        })
+        .weak()
+        .small(),
     );
 }
 

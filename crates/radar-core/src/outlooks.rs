@@ -117,8 +117,9 @@ impl OutlookFeature {
             "ENH" => Some(3),
             "MDT" => Some(4),
             "HIGH" => Some(5),
-            // Older/newer feeds occasionally carry only DN.
-            _ => match self.dn {
+            // Older/newer feeds occasionally carry only DN (empty label).
+            // Do not fall back on probabilistic labels like "0.05" (dn=5).
+            "" => match self.dn {
                 3 => Some(1),
                 4 => Some(2),
                 5 => Some(3),
@@ -126,6 +127,7 @@ impl OutlookFeature {
                 8 => Some(5),
                 _ => None,
             },
+            _ => None,
         }
     }
 
@@ -141,7 +143,7 @@ impl OutlookFeature {
             "HIGH" => {
                 "Widespread severe storms expected, including intense tornadoes, very large hail or damaging winds."
             }
-            _ => match self.dn {
+            "" => match self.dn {
                 2 => "General thunderstorms expected; severe weather is not anticipated.",
                 3 => "Isolated severe storms possible.",
                 4 => "Scattered severe storms possible.",
@@ -152,6 +154,7 @@ impl OutlookFeature {
                 }
                 _ => "Severe-storm risk area.",
             },
+            _ => "Severe-storm risk area.",
         }
     }
 

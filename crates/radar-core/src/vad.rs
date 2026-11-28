@@ -36,9 +36,18 @@ impl VadProfile {
 }
 
 pub fn vad_profile(volume: &Volume) -> VadProfile {
+    let preferred = if volume
+        .sweeps
+        .iter()
+        .any(|s| s.moment(Moment::DealiasedVelocity).is_some())
+    {
+        Moment::DealiasedVelocity
+    } else {
+        Moment::Velocity
+    };
     let mut levels = Vec::new();
     for sweep in &volume.sweeps {
-        let Some(level) = vad_level(sweep) else {
+        let Some(level) = vad_level(sweep, preferred) else {
             continue;
         };
         levels.push(level);
@@ -51,10 +60,8 @@ pub fn vad_profile(volume: &Volume) -> VadProfile {
     VadProfile { levels }
 }
 
-fn vad_level(sweep: &crate::Sweep) -> Option<VadLevel> {
-    let md = sweep
-        .moment(Moment::DealiasedVelocity)
-        .or_else(|| sweep.moment(Moment::Velocity))?;
+fn vad_level(sweep: &crate::Sweep, kind: Moment) -> Option<VadLevel> {
+    let md = sweep.moment(kind)?;
     if md.ray_count < 30 || md.gate_count == 0 {
         return None;
     }
@@ -68,11 +75,27 @@ fn vad_level(sweep: &crate::Sweep) -> Option<VadLevel> {
     None
 }
 
+fn det3(c0: [f64; 3], c1: [f64; 3], c2: [f64; 3]) -> f64 {
+    c0[0] * (c1[1] * c2[2] - c1[2] * c2[1]) - c1[0] * (c0[1] * c2[2] - c0[2] * c2[1])
+        + c2[0] * (c0[1] * c1[2] - c0[2] * c1[1])
+}
+
 fn fit_ring(md: &crate::MomentData, sweep: &crate::Sweep, target_km: f64) -> Option<VadLevel> {
+    let elev_deg =
+        if sweep.elevation_measured_deg.is_finite() && sweep.elevation_measured_deg != 0.0 {
+            sweep.elevation_measured_deg
+        } else {
+            sweep.elevation_deg
+        };
+    let cos_e = f64::from(elev_deg).to_radians().cos();
+    if cos_e.abs() < 0.1 {
+        return None;
+    }
     let target_m = target_km * 1000.0;
     let half_width_m = 2500.0;
+    let (mut ss, mut sc, mut sr) = (0.0, 0.0, 0.0);
     let (mut suu, mut svv, mut suv, mut sru, mut srv) = (0.0, 0.0, 0.0, 0.0, 0.0);
-    let (mut n, mut rsum, mut rr) = (0.0, 0.0, 0.0);
+    let (mut n, mut rsum) = (0.0, 0.0);
     for ray in 0..md.ray_count {
         let az = f64::from(
             sweep
@@ -91,6 +114,9 @@ fn fit_ring(md: &crate::MomentData, sweep: &crate::Sweep, target_km: f64) -> Opt
             let Some(vr) = md.value(ray, gate).map(f64::from) else {
                 continue;
             };
+            ss += s;
+            sc += c;
+            sr += vr;
             suu += s * s;
             svv += c * c;
             suv += s * c;
@@ -98,18 +124,26 @@ fn fit_ring(md: &crate::MomentData, sweep: &crate::Sweep, target_km: f64) -> Opt
             srv += vr * c;
             n += 1.0;
             rsum += range_m;
-            rr += range_m * range_m;
         }
     }
     if n < 20.0 {
         return None;
     }
-    let det = suu * svv - suv * suv;
+    // Browning & Wexler 3-parameter VAD fit: v_r = a0 + a1*sin(az) + b1*cos(az)
+    // where a1 = u*cos(elev), b1 = v*cos(elev), and a0 captures divergence/fall speed.
+    let col0 = [n, ss, sc];
+    let col1 = [ss, suu, suv];
+    let col2 = [sc, suv, svv];
+    let rhs = [sr, sru, srv];
+    let det = det3(col0, col1, col2);
     if det.abs() < 1e-9 {
         return None;
     }
-    let u = (sru * svv - srv * suv) / det;
-    let v = (srv * suu - sru * suv) / det;
+    let a0 = det3(rhs, col1, col2) / det;
+    let a1 = det3(col0, rhs, col2) / det;
+    let b1 = det3(col0, col1, rhs) / det;
+    let u = a1 / cos_e;
+    let v = b1 / cos_e;
     let speed = u.hypot(v);
     let dir = (270.0 - v.atan2(u).to_degrees()).rem_euclid(360.0);
     let mean_range = rsum / n;
@@ -133,7 +167,7 @@ fn fit_ring(md: &crate::MomentData, sweep: &crate::Sweep, target_km: f64) -> Opt
             let Some(vr) = md.value(ray, gate).map(f64::from) else {
                 continue;
             };
-            let model = u * s + v * c;
+            let model = a0 + a1 * s + b1 * c;
             err += (vr - model) * (vr - model);
         }
     }
@@ -141,11 +175,7 @@ fn fit_ring(md: &crate::MomentData, sweep: &crate::Sweep, target_km: f64) -> Opt
     if !speed.is_finite() || rms > 12.0 {
         return None;
     }
-    let height_m = f64::from(beam_height_km(
-        (mean_range / 1000.0) as f32,
-        sweep.elevation_deg,
-    )) * 1000.0;
-    let _ = rr;
+    let height_m = f64::from(beam_height_km((mean_range / 1000.0) as f32, elev_deg)) * 1000.0;
     Some(VadLevel {
         height_m,
         u_ms: u,

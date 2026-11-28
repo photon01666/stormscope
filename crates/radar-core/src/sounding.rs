@@ -84,10 +84,13 @@ impl Sounding {
         source: impl Into<String>,
         mut levels: Vec<SoundingLevel>,
     ) -> Self {
-        levels.sort_by(|a, b| b.pressure_hpa.partial_cmp(&a.pressure_hpa).unwrap());
         levels.retain(|l| {
-            l.pressure_hpa.is_finite() && l.height_m.is_finite() && l.temp_c.is_finite()
+            l.pressure_hpa.is_finite()
+                && l.pressure_hpa > 0.0
+                && l.height_m.is_finite()
+                && l.temp_c.is_finite()
         });
+        levels.sort_by(|a, b| b.pressure_hpa.total_cmp(&a.pressure_hpa));
 
         let mut s = Self {
             latitude,
@@ -126,11 +129,12 @@ impl Sounding {
     /// buoyancy gate ramps up to full strength at 1000 J/kg, so a strong wind
     /// field cannot make a negligible-CAPE profile look favorable by itself.
     pub fn severe_potential(&self) -> f64 {
+        let sfc_z = self.levels.first().map(|l| l.height_m).unwrap_or(0.0);
         let cape = (self.sb_cape_jkg.max(0.0) / 4000.0).clamp(0.0, 1.0).sqrt();
         let shear = (self.shear_0_6km_ms / 30.0).clamp(0.0, 1.0);
         let lcl = self
             .lcl_height_m
-            .map(|z| ((2500.0 - z) / 1500.0).clamp(0.0, 1.0))
+            .map(|z| ((2500.0 - (z - sfc_z).max(0.0)) / 1500.0).clamp(0.0, 1.0))
             .unwrap_or(0.5);
         let buoyancy_gate = (self.sb_cape_jkg.max(0.0) / 1000.0).clamp(0.0, 1.0);
         let gate = buoyancy_gate * self.convective_gate();
@@ -163,12 +167,13 @@ impl Sounding {
     /// low-level shear carry most of the weight, but the score is still
     /// gated by buoyancy: tornadoes need updrafts.
     pub fn tornado_potential(&self) -> f64 {
+        let sfc_z = self.levels.first().map(|l| l.height_m).unwrap_or(0.0);
         let srh1 = (self.srh_0_1km.max(0.0) / 300.0).clamp(0.0, 1.0);
         let srh3 = (self.srh_0_3km.max(0.0) / 400.0).clamp(0.0, 1.0);
         let shear1 = (self.shear_0_1km_ms / 20.0).clamp(0.0, 1.0);
         let lcl = self
             .lcl_height_m
-            .map(|z| ((2200.0 - z) / 1400.0).clamp(0.0, 1.0))
+            .map(|z| ((2200.0 - (z - sfc_z).max(0.0)) / 1400.0).clamp(0.0, 1.0))
             .unwrap_or(0.5);
         let cape = (self.sb_cape_jkg.max(0.0) / 3000.0).clamp(0.0, 1.0).sqrt();
         // Tornadoes can occur with less buoyancy than organized severe
@@ -387,9 +392,9 @@ impl Sounding {
 
         match lfc_idx {
             Some(lfc_i) => {
-                lfc = Some(levels[lfc_i].pressure_hpa);
-                // CIN: negative area from the surface to the LFC.
-                for i in 1..=lfc_i {
+                // CIN: negative area from the surface to the bottom of the
+                // first positively buoyant layer (lfc_i - 1).
+                for i in 1..lfc_i {
                     let dz = levels[i].height_m - levels[i - 1].height_m;
                     if dz <= 0.0 {
                         continue;
@@ -399,6 +404,40 @@ impl Sounding {
                         cin += b_avg * dz;
                     }
                 }
+                // Include the first buoyant layer (lfc_i - 1 .. lfc_i): split
+                // at the zero-buoyancy crossing if b[lfc_i - 1] < 0, and clamp
+                // the buoyant portion to >= z_lcl.
+                let z0 = levels[lfc_i - 1].height_m;
+                let z1 = levels[lfc_i].height_m;
+                let b0 = b[lfc_i - 1];
+                let b1 = b[lfc_i];
+                let dz_first = z1 - z0;
+                let mut lfc_p = levels[lfc_i].pressure_hpa;
+                if dz_first > 0.0 {
+                    let z_cross = if b0 < 0.0 && b1 > 0.0 {
+                        let frac = (-b0 / (b1 - b0)).clamp(0.0, 1.0);
+                        let zc = z0 + frac * dz_first;
+                        cin += 0.5 * b0 * (zc - z0);
+                        zc
+                    } else {
+                        z0
+                    };
+                    let z_start = z_cross.max(z_lcl).min(z1);
+                    let f_start = ((z_start - z0) / dz_first).clamp(0.0, 1.0);
+                    let b_start = b0 + f_start * (b1 - b0);
+                    if z1 > z_start {
+                        let pos = 0.5 * (b_start + b1) * (z1 - z_start);
+                        if pos > 0.0 {
+                            cape += pos;
+                        }
+                    }
+                    let pa = levels[lfc_i - 1].pressure_hpa;
+                    let pb = levels[lfc_i].pressure_hpa;
+                    if pa > 0.0 && pb > 0.0 {
+                        lfc_p = (pa.ln() + f_start * (pb.ln() - pa.ln())).exp();
+                    }
+                }
+                lfc = Some(lfc_p);
                 // CAPE: positive area from the LFC to the EL.
                 let mut last_positive = lfc_i;
                 for i in (lfc_i + 1)..levels.len() {
@@ -504,8 +543,14 @@ fn interp_height(levels: &[SoundingLevel], pressure_hpa: f64) -> f64 {
         let a = &levels[i];
         let b = &levels[i + 1];
         if pressure_hpa <= a.pressure_hpa && pressure_hpa >= b.pressure_hpa {
+            if a.pressure_hpa <= 0.0 || b.pressure_hpa <= 0.0 || pressure_hpa <= 0.0 {
+                return a.height_m;
+            }
             let la = a.pressure_hpa.ln();
             let lb = b.pressure_hpa.ln();
+            if (la - lb).abs() < 1e-12 {
+                return a.height_m;
+            }
             let lp = pressure_hpa.ln();
             let t = (la - lp) / (la - lb);
             return a.height_m + t * (b.height_m - a.height_m);
@@ -573,13 +618,13 @@ fn wet_bulb_zero(levels: &[SoundingLevel]) -> Option<f64> {
 
 fn bulk_shear(levels: &[SoundingLevel], height_m: f64) -> f64 {
     let bottom = &levels[0];
+    let target_m = bottom.height_m + height_m;
     let top = levels
         .iter()
         .min_by(|a, b| {
-            (a.height_m - height_m)
+            (a.height_m - target_m)
                 .abs()
-                .partial_cmp(&(b.height_m - height_m).abs())
-                .unwrap()
+                .total_cmp(&(b.height_m - target_m).abs())
         })
         .unwrap_or(bottom);
     let du = top.u_ms - bottom.u_ms;
@@ -588,9 +633,10 @@ fn bulk_shear(levels: &[SoundingLevel], height_m: f64) -> f64 {
 }
 
 fn storm_motion(levels: &[SoundingLevel]) -> (f64, f64) {
+    let target_m = levels[0].height_m + 6000.0;
     let top_idx = levels
         .iter()
-        .position(|l| l.height_m >= 6000.0)
+        .position(|l| l.height_m >= target_m)
         .unwrap_or(levels.len() - 1)
         .max(1);
     let mean_u = levels[..=top_idx].iter().map(|l| l.u_ms).sum::<f64>() / (top_idx + 1) as f64;
@@ -606,21 +652,23 @@ fn storm_motion(levels: &[SoundingLevel]) -> (f64, f64) {
 
 fn storm_relative_helicity(levels: &[SoundingLevel], height_m: f64) -> f64 {
     let (cm_u, cm_v) = storm_motion(levels);
+    let target_m = levels[0].height_m + height_m;
     let mut srh = 0.0;
     for i in 0..levels.len() - 1 {
         let a = &levels[i];
         let b = &levels[i + 1];
-        if a.height_m > height_m {
+        if a.height_m > target_m {
             break;
         }
-        let top = b.height_m.min(height_m);
+        let top = b.height_m.min(target_m);
         if top <= a.height_m {
             continue;
         }
         let frac = (top - a.height_m) / (b.height_m - a.height_m).max(1e-6);
         let u_b = a.u_ms + frac * (b.u_ms - a.u_ms);
         let v_b = a.v_ms + frac * (b.v_ms - a.v_ms);
-        srh += (a.u_ms - cm_u) * (v_b - a.v_ms) - (a.v_ms - cm_v) * (u_b - a.u_ms);
+        // Davies-Jones et al. (1990): sum [(v_i - c_y)(u_{i+1} - u_i) - (u_i - c_x)(v_{i+1} - v_i)].
+        srh += (a.v_ms - cm_v) * (u_b - a.u_ms) - (a.u_ms - cm_u) * (v_b - a.v_ms);
     }
     srh
 }

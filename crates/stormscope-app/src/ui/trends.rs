@@ -15,6 +15,13 @@ pub fn storm_trends_window(ctx: &egui::Context, app: &mut StormApp, area: egui::
     let volumes: Vec<std::sync::Arc<radar_core::Volume>> =
         app.state.ring.iter().map(|f| f.volume.clone()).collect();
     let key = history_key(&volumes, app.state.tilt_deg);
+    if app
+        .state
+        .storm_trends_requested
+        .is_some_and(|prev| prev != key)
+    {
+        app.state.storm_trends_error = None;
+    }
     if volumes.len() >= 2
         && app.state.storm_trends_key != Some(key)
         && app.state.storm_trends_requested != Some(key)
@@ -51,7 +58,7 @@ pub fn storm_trends_window(ctx: &egui::Context, app: &mut StormApp, area: egui::
     #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
     let mut close = false;
     let window = egui::Window::new("Storm trends")
-        .id(egui::Id::new("stormscope.storm_trends.compact"))
+        .id(app.window_id("stormscope.storm_trends.compact"))
         .default_pos(ctx.content_rect().center())
         .max_width((screen.x - 32.0).max(200.0));
     // The phone's full-pane window is anchored top-left; the centre pivot is
@@ -247,16 +254,21 @@ pub fn storm_trends_window(ctx: &egui::Context, app: &mut StormApp, area: egui::
     if refresh {
         app.state.storm_trends = None;
         app.state.storm_trends_key = None;
-        app.state.storm_trends_requested = None;
         app.state.storm_trends_error = None;
-        app.state.storm_trends_pending = true;
-        let _ = app.tx.send(crate::app::DataCmd::LoadStormHistory {
-            volumes,
-            key,
-            tilt_deg: app.state.tilt_deg,
-            lat: site.latitude,
-            lon: site.longitude,
-        });
+        if volumes.len() >= 2 {
+            app.state.storm_trends_requested = Some(key);
+            app.state.storm_trends_pending = true;
+            let _ = app.tx.send(crate::app::DataCmd::LoadStormHistory {
+                volumes,
+                key,
+                tilt_deg: app.state.tilt_deg,
+                lat: site.latitude,
+                lon: site.longitude,
+            });
+        } else {
+            app.state.storm_trends_requested = None;
+            app.state.storm_trends_pending = false;
+        }
     }
     app.state.storm_trends_open = open;
 }
@@ -286,7 +298,8 @@ fn lightning_trend_section(ui: &mut egui::Ui, app: &mut StormApp, scale: f32) {
         }
     }
     let points: Vec<(chrono::DateTime<chrono::Utc>, f64)> = bins.into_iter().collect();
-    if points.is_empty() {
+    let total_60: f64 = points.iter().map(|(_, c)| *c).sum();
+    if points.is_empty() || total_60 <= 0.0 {
         ui.label(
             egui::RichText::new("No GLM flash data in the last 60 min.")
                 .weak()
@@ -294,14 +307,17 @@ fn lightning_trend_section(ui: &mut egui::Ui, app: &mut StormApp, scale: f32) {
         );
         return;
     }
-    let total_60: f64 = points.iter().map(|(_, c)| *c).sum();
     let total_30: f64 = points.iter().rev().take(30).map(|(_, c)| *c).sum();
     let total_10: f64 = points.iter().rev().take(10).map(|(_, c)| *c).sum();
     let peak = points.iter().map(|(_, c)| *c).fold(0.0f64, f64::max);
-    let peak_time = points
-        .iter()
-        .find(|(_, c)| (*c - peak).abs() < 1e-9)
-        .map(|(t, _)| *t);
+    let peak_time = (peak > 0.0)
+        .then(|| {
+            points
+                .iter()
+                .find(|(_, c)| (*c - peak).abs() < 1e-9)
+                .map(|(t, _)| *t)
+        })
+        .flatten();
     let last_min = points.last().map(|(_, c)| *c).unwrap_or(0.0);
     let prev_min = if points.len() >= 2 {
         points[points.len() - 2].1
@@ -417,7 +433,7 @@ fn lightning_chart(
                 p.text(
                     egui::pos2(x, rect.bottom() - 2.0),
                     egui::Align2::CENTER_BOTTOM,
-                    t.format("%H:%M").to_string(),
+                    t.format("%H:%MZ").to_string(),
                     egui::FontId::monospace(9.0),
                     egui::Color32::from_gray(120),
                 );

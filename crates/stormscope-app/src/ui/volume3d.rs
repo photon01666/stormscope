@@ -216,10 +216,11 @@ pub fn show_pane(ui: &mut egui::Ui, app: &mut StormApp, rect: Rect) {
         let column = FIT_ECHO_TOP_KM * ve;
         let mpp_km =
             radar_render::meters_per_pixel(app.state.view.center_lat, app.state.view.zoom) / 1000.0;
-        let map_matched = app.map_rect_at.map(|r| {
+        let map_matched = app.map_rect_at.map(|_| {
             // Points per km in the 3D pane = pane points / the km the camera
-            // sees vertically; set equal to the map's 1 / mpp.
-            let d = (r.height() as f64 * mpp_km) / (2.0 * half_fov as f64);
+            // sees vertically; set equal to the map's 1 / mpp using this pane's
+            // own height.
+            let d = (rect.height().max(1.0) as f64 * mpp_km) / (2.0 * half_fov as f64);
             d as f32
         });
         app.state.view3d_dist_km = map_matched
@@ -452,9 +453,9 @@ pub fn show_pane(ui: &mut egui::Ui, app: &mut StormApp, rect: Rect) {
         if w || s || a || d || q || e {
             let yaw = app.state.view3d_yaw.to_radians();
             let (sy, cy) = yaw.sin_cos();
-            // Ground-plane forward (away from the camera) and its right.
-            let (fx, fy) = (sy, cy);
-            let (rx, ry) = (cy, -sy);
+            // Ground-plane forward (away from the camera: target - eye) and its right.
+            let (fx, fy) = (-sy, cy);
+            let (rx, ry) = (cy, sy);
             let speed = camera.distance_km * WASD_SPEED * if shift { 3.0 } else { 1.0 } * dt;
             let (mut dx, mut dy, mut dz) = (0.0f32, 0.0f32, 0.0f32);
             if w {
@@ -488,6 +489,7 @@ pub fn show_pane(ui: &mut egui::Ui, app: &mut StormApp, rect: Rect) {
             ui.ctx().request_repaint();
         }
     }
+    #[cfg(not(target_os = "android"))]
     if resp.hovered() {
         // The display sliders live in the pane's Controls window now; the
         // wheel always zooms the camera.
@@ -501,11 +503,11 @@ pub fn show_pane(ui: &mut egui::Ui, app: &mut StormApp, rect: Rect) {
             app.view3d_interact_at = std::time::Instant::now();
         }
     }
-    // Pinch to zoom (touch): while two fingers are on the pane, egui reports
-    // the gesture's proportional zoom factor each frame.
-    if resp.is_pointer_button_down_on() {
+    // Pinch to zoom (touch & trackpad): while fingers are on the pane or a
+    // trackpad pinch arrives over it, egui reports the proportional zoom delta.
+    if resp.is_pointer_button_down_on() || resp.hovered() {
         let zoom = ui.ctx().input(|i| i.zoom_delta());
-        if zoom != 1.0 {
+        if zoom > 0.0 && (zoom - 1.0).abs() > 1e-6 {
             let max_r_f = f64::from(max_r.max(20.0));
             let d = (f64::from(app.state.view3d_dist_km).max(1.0) / f64::from(zoom))
                 .clamp(max_r_f * 0.08, max_r_f * 8.0);
@@ -588,9 +590,18 @@ pub fn show_pane(ui: &mut egui::Ui, app: &mut StormApp, rect: Rect) {
         } else {
             None
         };
+        let clicked_id: Option<String> = if resp.clicked() {
+            hovered_id.clone().or_else(|| {
+                resp.interact_pointer_pos()
+                    .filter(|p| rect.contains(*p))
+                    .and_then(|p| warning_under_pointer(&polys, p).map(str::to_string))
+            })
+        } else {
+            None
+        };
         // Clicking one opens its NOAA detail popup — the same window the 2D
         // map's click opens (and the same afterglow highlight).
-        if let Some(id) = hovered_id.as_ref().filter(|_| resp.clicked()) {
+        if let Some(id) = clicked_id.as_ref() {
             let historical = polys
                 .iter()
                 .find(|p| p.id == *id)
@@ -637,32 +648,54 @@ pub fn show_pane(ui: &mut egui::Ui, app: &mut StormApp, rect: Rect) {
             let fill = poly.color.gamma_multiply(wash * calm);
             let wall_fill = poly.color.gamma_multiply(wash * 0.6 * calm);
 
-            // Extruded walls first, so the polygon wraps the storm and the
-            // outlines still read on top of them.
-            if let Some(top) = &poly.top {
-                for i in 0..poly.base.len() {
-                    let j = (i + 1) % poly.base.len();
-                    painter.add(egui::Shape::convex_polygon(
-                        vec![poly.base[i], poly.base[j], top[j], top[i]],
-                        wall_fill,
-                        Stroke::NONE,
+            // Extruded walls first, so every polygon ring wraps the storm and
+            // the outlines still read on top of them.
+            for (ring_base, ring_top) in poly.rings_iter() {
+                if let Some(top) = ring_top {
+                    for i in 0..ring_base.len() {
+                        let j = (i + 1) % ring_base.len();
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![ring_base[i], ring_base[j], top[j], top[i]],
+                            wall_fill,
+                            Stroke::NONE,
+                        ));
+                    }
+                    // Vertical corners: without them a translucent wall of one
+                    // color reads as a haze, not a box around the storm.
+                    for (b, t) in ring_base.iter().zip(top) {
+                        painter.line_segment(
+                            [*b, *t],
+                            Stroke::new(
+                                scale,
+                                poly.color.gamma_multiply((0.5 + 0.4 * intensity) * calm),
+                            ),
+                        );
+                    }
+                    if glow > 0.0 {
+                        for (width, alpha) in [(4.5, 0.30), (8.5, 0.15)] {
+                            painter.add(egui::Shape::closed_line(
+                                top.to_vec(),
+                                Stroke::new(
+                                    width * scale,
+                                    poly.color.gamma_multiply(alpha * intensity),
+                                ),
+                            ));
+                        }
+                    }
+                    // The rim: where the wall ends up in the air.
+                    painter.add(egui::Shape::closed_line(
+                        top.to_vec(),
+                        Stroke::new(
+                            (1.2 * scale + 0.9 * scale * intensity) * calm.max(0.6),
+                            poly.color.gamma_multiply(0.85 * calm),
+                        ),
                     ));
                 }
-                // Vertical corners: without them a translucent wall of one
-                // color reads as a haze, not a box around the storm.
-                for (b, t) in poly.base.iter().zip(top) {
-                    painter.line_segment(
-                        [*b, *t],
-                        Stroke::new(
-                            scale,
-                            poly.color.gamma_multiply((0.5 + 0.4 * intensity) * calm),
-                        ),
-                    );
-                }
+
                 if glow > 0.0 {
                     for (width, alpha) in [(4.5, 0.30), (8.5, 0.15)] {
                         painter.add(egui::Shape::closed_line(
-                            top.clone(),
+                            ring_base.to_vec(),
                             Stroke::new(
                                 width * scale,
                                 poly.color.gamma_multiply(alpha * intensity),
@@ -670,37 +703,22 @@ pub fn show_pane(ui: &mut egui::Ui, app: &mut StormApp, rect: Rect) {
                         ));
                     }
                 }
-                // The rim: where the wall ends up in the air.
+                // Earcut the ground polygon: watch unions are notched concave
+                // shapes, and a convex mesh of a concave ring fans from its
+                // first vertex (the gray/white starburst on the 2D map, same
+                // here).
+                let ring_vec = ring_base.to_vec();
+                if let Some(mesh) = super::map::triangulate(std::slice::from_ref(&ring_vec), fill) {
+                    painter.add(mesh);
+                }
                 painter.add(egui::Shape::closed_line(
-                    top.clone(),
+                    ring_vec,
                     Stroke::new(
-                        (1.2 * scale + 0.9 * scale * intensity) * calm.max(0.6),
-                        poly.color.gamma_multiply(0.85 * calm),
+                        (1.8 * scale + 1.2 * scale * intensity) * calm.max(0.6),
+                        poly.color.gamma_multiply(calm),
                     ),
                 ));
             }
-
-            if glow > 0.0 {
-                for (width, alpha) in [(4.5, 0.30), (8.5, 0.15)] {
-                    painter.add(egui::Shape::closed_line(
-                        poly.base.clone(),
-                        Stroke::new(width * scale, poly.color.gamma_multiply(alpha * intensity)),
-                    ));
-                }
-            }
-            // Earcut the ground polygon: watch unions are notched concave
-            // shapes, and a convex mesh of a concave ring fans from its first
-            // vertex (the gray/white starburst on the 2D map, same here).
-            if let Some(mesh) = super::map::triangulate(std::slice::from_ref(&poly.base), fill) {
-                painter.add(mesh);
-            }
-            painter.add(egui::Shape::closed_line(
-                poly.base.clone(),
-                Stroke::new(
-                    (1.8 * scale + 1.2 * scale * intensity) * calm.max(0.6),
-                    poly.color.gamma_multiply(calm),
-                ),
-            ));
             if glow > 0.0 {
                 super::map::draw_tag_label(
                     &painter,
@@ -949,12 +967,8 @@ pub fn show_pane(ui: &mut egui::Ui, app: &mut StormApp, rect: Rect) {
     // Nothing under the ray: no readout at all (the cursor is on empty sky or
     // bare ground — a plate saying so is noise).
     if let Some((pos, report)) = probe.filter(|(_, r)| r.max.is_some()) {
-        let unit = moment.unit();
         // Categorical products (HCA) read by name; numeric ones by value.
-        let value_text = |v: f32| match moment.value_label(v) {
-            Some(label) => format!("{} {label}", moment.label()),
-            None => format!("{} {:.0} {}", moment.label(), v, unit),
-        };
+        let value_text = |v: f32| super::map::format_moment_value(moment, v);
         let marker = |hit: &radar_render::ProbeHit, color: Color32| -> Option<egui::Pos2> {
             let p = project([hit.pos_km[0], hit.pos_km[1], hit.pos_km[2] * ve])?;
             let g = project([hit.pos_km[0], hit.pos_km[1], 0.0])?;
@@ -1113,10 +1127,12 @@ struct GroundPoly {
     id: String,
     event: String,
     color: Color32,
-    /// The ground ring, projected (pane pixels).
+    /// First projected ground ring (pane pixels).
     base: Vec<egui::Pos2>,
     /// The same ring at the wall height, when the polygons are extruded.
     top: Option<Vec<egui::Pos2>>,
+    /// Additional rings for multi-polygon warnings/watches (projected base + optional top).
+    extra_rings: Vec<(Vec<egui::Pos2>, Option<Vec<egui::Pos2>>)>,
     center: egui::Pos2,
     area: f32,
     /// A historical (archive day) warning: drawn calm — the live warnings
@@ -1125,11 +1141,21 @@ struct GroundPoly {
 }
 
 impl GroundPoly {
-    /// Rings used for hit testing: the ground ring plus the wall's top ring
-    /// when extruded, so the whole prism is a target — what wraps the storm
-    /// is what a click opens.
+    /// Every projected `(base, top)` ring pair of this warning.
+    fn rings_iter(&self) -> impl Iterator<Item = (&[egui::Pos2], Option<&[egui::Pos2]>)> {
+        std::iter::once((self.base.as_slice(), self.top.as_deref())).chain(
+            self.extra_rings
+                .iter()
+                .map(|(b, t)| (b.as_slice(), t.as_deref())),
+        )
+    }
+
+    /// Rings used for hit testing: every ground ring plus its wall top ring
+    /// when extruded, so the whole prism (including multi-polygon parts) is a
+    /// target — what wraps the storm is what a click opens.
     fn hit_rings(&self) -> impl Iterator<Item = &[egui::Pos2]> {
-        std::iter::once(self.base.as_slice()).chain(self.top.as_deref())
+        self.rings_iter()
+            .flat_map(|(b, t)| std::iter::once(b).chain(t))
     }
 }
 
@@ -1153,9 +1179,12 @@ fn polygon_prism(
     let walls = top_km > 0.01;
     let mut base: Vec<egui::Pos2> = Vec::new();
     let mut top: Option<Vec<egui::Pos2>> = None;
+    let mut extra_rings: Vec<(Vec<egui::Pos2>, Option<Vec<egui::Pos2>>)> = Vec::new();
     let mut area = 0.0f32;
     let mut in_view = false;
-    for (i, ring) in rings.iter().enumerate() {
+    let mut label_ring_area = -1.0f32;
+    let mut center = egui::Pos2::ZERO;
+    for ring in rings {
         if ring.len() < 3 {
             continue;
         }
@@ -1185,34 +1214,38 @@ fn polygon_prism(
         }
         in_view |=
             bpts.iter().any(|p| visible.contains(*p)) || tpts.iter().any(|p| visible.contains(*p));
-        area += screen_ring_area(&bpts);
-        // The exterior ring (the first) is what gets drawn and hit-tested: a
-        // warning with holes is rare enough to keep the outline only.
-        if i == 0 {
+        let ring_area = screen_ring_area(&bpts);
+        area += ring_area;
+        let ring_top = walls.then_some(tpts);
+        if ring_area > label_ring_area {
+            label_ring_area = ring_area;
+            let n = bpts.len() as f32;
+            let base_center = bpts.iter().fold(Vec2::ZERO, |acc, p| acc + p.to_vec2()) / n;
+            center = match &ring_top {
+                Some(t) if !t.is_empty() => {
+                    let top_center = t.iter().fold(Vec2::ZERO, |acc, p| acc + p.to_vec2()) / n;
+                    ((base_center + top_center) * 0.5).to_pos2()
+                }
+                _ => base_center.to_pos2(),
+            };
+        }
+        if base.is_empty() {
             base = bpts;
-            top = walls.then_some(tpts);
+            top = ring_top;
+        } else {
+            extra_rings.push((bpts, ring_top));
         }
     }
     if !in_view || base.is_empty() {
         return None;
     }
-    let n = base.len() as f32;
-    let base_center = base.iter().fold(Vec2::ZERO, |acc, p| acc + p.to_vec2()) / n;
-    // The name sits at the wall's midpoint, so it reads with the prism
-    // instead of being buried under the volume at the ground center.
-    let center = match &top {
-        Some(t) if !t.is_empty() => {
-            let top_center = t.iter().fold(Vec2::ZERO, |acc, p| acc + p.to_vec2()) / n;
-            ((base_center + top_center) * 0.5).to_pos2()
-        }
-        _ => base_center.to_pos2(),
-    };
     Some(GroundPoly {
         id: w.id.clone(),
         event: w.event.clone(),
         color: super::alerts::warning_color(w),
         base,
         top,
+        extra_rings,
         center,
         area: area.max(1.0),
         historical,
@@ -1352,6 +1385,7 @@ mod tests {
             center: (sum / n).to_pos2(),
             base,
             top: None,
+            extra_rings: Vec::new(),
             historical: false,
         }
     }
@@ -1440,6 +1474,15 @@ mod tests {
         let mut zone = warning("d", &ring);
         zone.polygon = None;
         assert!(polygon_prism(&zone, project, 120.0, &pane, false).is_none());
+
+        // Multi-polygon warning keeps all projected rings for rendering and hit testing.
+        let ring2 = [(-99.6, 39.8), (-99.5, 39.8), (-99.5, 39.9), (-99.6, 39.9)];
+        let mut multi = warning("m", &ring);
+        multi.polygon = Some(vec![ring.to_vec(), ring2.to_vec()]);
+        let mp = polygon_prism(&multi, project, 0.0, &pane, false).expect("multi-ring prism");
+        assert_eq!(mp.extra_rings.len(), 1);
+        let p2 = project(-99.55, 39.85, 0.0).unwrap();
+        assert_eq!(warning_under_pointer(&[mp], p2), Some("m"));
     }
 
     /// The 3D warning pointer rule: outline reach beats containment, and

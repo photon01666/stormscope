@@ -180,19 +180,32 @@ impl WarningArchiveSource {
     /// days are never re-fetched: the archive is immutable history.
     pub fn ensure_day_cached(&self, date: NaiveDate) -> Result<()> {
         let path = self.day_path(date);
-        if path.exists() {
+        let today = Utc::now().date_naive();
+        if date < today && path.exists() {
             return Ok(());
         }
         let bytes = self.fetch_day(date)?;
-        std::fs::create_dir_all(&self.cache_dir).ok();
-        // Atomic: a torn write must never poison the permanent entry.
-        let tmp = path.with_extension("zip.part");
-        std::fs::write(&tmp, &bytes).ok();
-        std::fs::rename(&tmp, &path).ok();
+        if date >= today {
+            // Today's UTC day is still accumulating warnings; don't freeze an
+            // incomplete zip on disk permanently.
+            return Ok(());
+        }
+        std::fs::create_dir_all(&self.cache_dir)
+            .with_context(|| format!("creating {}", self.cache_dir.display()))?;
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("zip.{}.{seq}.part", std::process::id()));
+        if let Err(e) = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("caching warning archive for {date}"));
+        }
         Ok(())
     }
 
     fn day_bytes(&self, date: NaiveDate) -> Result<Vec<u8>> {
+        if date >= Utc::now().date_naive() {
+            return self.fetch_day(date);
+        }
         self.ensure_day_cached(date)?;
         std::fs::read(self.day_path(date))
             .map_err(|e| anyhow!("reading cached warning archive for {date}: {e}"))
@@ -247,6 +260,14 @@ impl WarningArchiveSource {
     /// forever — the archive is immutable. The request only happens when
     /// the user opens a historical warning's details.
     pub fn product_text(&self, product_id: &str) -> Result<String> {
+        let product_id = product_id.trim();
+        if product_id.is_empty()
+            || !product_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            bail!("invalid NWS product id: {product_id:?}");
+        }
         let path = self.text_dir.join(format!("{product_id}.txt"));
         if let Ok(text) = std::fs::read_to_string(&path) {
             return Ok(text);
@@ -254,10 +275,18 @@ impl WarningArchiveSource {
         let url = format!("https://mesonet.agron.iastate.edu/api/1/nwstext/{product_id}");
         let bytes = self.get_bytes(&url)?;
         let text = String::from_utf8_lossy(&bytes).to_string();
-        std::fs::create_dir_all(&self.text_dir).ok();
-        let tmp = path.with_extension("txt.part");
-        std::fs::write(&tmp, &text).ok();
-        std::fs::rename(&tmp, &path).ok();
+        if std::fs::create_dir_all(&self.text_dir).is_ok() {
+            static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = path.with_extension(format!("txt.{}.{seq}.part", std::process::id()));
+            if std::fs::write(&tmp, &text).is_ok() {
+                if std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
         Ok(text)
     }
 }
@@ -282,6 +311,9 @@ pub fn parse_day_zip(bytes: &[u8]) -> Result<Vec<HistoricWarning>> {
 
     let mut out = Vec::with_capacity(table.records.len());
     for (i, rec) in table.records.iter().enumerate() {
+        let Some(rec) = rec.as_deref() else {
+            continue; // deleted DBF row: keep index `i` aligned with `shapes`
+        };
         let get = |name: &str| table.value(rec, name).unwrap_or("");
         let issued = parse_ts(get("ISSUED"));
         let expires = parse_ts(get("EXPIRED"));
@@ -393,16 +425,23 @@ fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
     const EOCD: u32 = 0x0605_4b50;
     const CENTRAL: u32 = 0x0201_4b50;
     const LOCAL: u32 = 0x0403_4b50;
-    // End of central directory: scan the tail (comment ≤ 64 KiB).
+    // End of central directory: scan the tail (comment ≤ 64 KiB, EOCD >= 22 bytes).
+    if bytes.len() < 22 {
+        bail!("zip: too short");
+    }
     let tail_start = bytes.len().saturating_sub(66_000);
-    let eocd = (tail_start..bytes.len().saturating_sub(3))
+    let eocd = (tail_start..=bytes.len() - 22)
         .rev()
-        .find(|&i| le32(bytes, i) == Some(EOCD))
+        .find(|&i| {
+            le32(bytes, i) == Some(EOCD)
+                && le16(bytes, i + 20).and_then(|c| i.checked_add(22)?.checked_add(c as usize))
+                    == Some(bytes.len())
+        })
         .ok_or_else(|| anyhow!("zip: no end-of-central-directory"))?;
     let count = le16(bytes, eocd + 10).unwrap_or(0) as usize;
     let mut pos = le32(bytes, eocd + 16).ok_or_else(|| anyhow!("zip: no cd offset"))? as usize;
 
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
         if le32(bytes, pos) != Some(CENTRAL) {
             bail!("zip: bad central directory entry at {pos}");
@@ -416,22 +455,38 @@ fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
         if comp_size == u32::MAX as usize || local_off == u32::MAX as usize {
             bail!("zip: zip64 archives are not supported");
         }
+        let name_start = pos
+            .checked_add(46)
+            .ok_or_else(|| anyhow!("zip: offset overflow"))?;
+        let name_end = name_start
+            .checked_add(name_len)
+            .ok_or_else(|| anyhow!("zip: name overflow"))?;
         let name = String::from_utf8_lossy(
             bytes
-                .get(pos + 46..pos + 46 + name_len)
+                .get(name_start..name_end)
                 .ok_or_else(|| anyhow!("zip: truncated name"))?,
         )
         .to_string();
-        pos += 46 + name_len + extra_len + comment_len;
+        pos = name_end
+            .checked_add(extra_len)
+            .and_then(|p| p.checked_add(comment_len))
+            .ok_or_else(|| anyhow!("zip: entry overflow"))?;
 
         if le32(bytes, local_off) != Some(LOCAL) {
             bail!("zip: bad local header for {name}");
         }
         let l_name = le16(bytes, local_off + 26).unwrap_or(0) as usize;
         let l_extra = le16(bytes, local_off + 28).unwrap_or(0) as usize;
-        let data_at = local_off + 30 + l_name + l_extra;
+        let data_at = local_off
+            .checked_add(30)
+            .and_then(|p| p.checked_add(l_name))
+            .and_then(|p| p.checked_add(l_extra))
+            .ok_or_else(|| anyhow!("zip: local offset overflow"))?;
+        let data_end = data_at
+            .checked_add(comp_size)
+            .ok_or_else(|| anyhow!("zip: data size overflow"))?;
         let raw = bytes
-            .get(data_at..data_at + comp_size)
+            .get(data_at..data_end)
             .ok_or_else(|| anyhow!("zip: truncated data for {name}"))?;
         let data = match method {
             0 => raw.to_vec(),
@@ -450,11 +505,13 @@ fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
 }
 
 fn le16(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
+    let end = at.checked_add(2)?;
+    Some(u16::from_le_bytes(b.get(at..end)?.try_into().ok()?))
 }
 
 fn le32(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+    let end = at.checked_add(4)?;
+    Some(u32::from_le_bytes(b.get(at..end)?.try_into().ok()?))
 }
 
 // ------------------------------- dbf --------------------------------------
@@ -467,7 +524,7 @@ struct Dbf {
         usize, /*offset in record*/
         usize, /*length*/
     )>,
-    records: Vec<Vec<u8>>,
+    records: Vec<Option<Vec<u8>>>,
 }
 
 impl Dbf {
@@ -478,13 +535,13 @@ impl Dbf {
         let n_records = le32(bytes, 4).unwrap_or(0) as usize;
         let header_len = le16(bytes, 8).unwrap_or(0) as usize;
         let record_len = le16(bytes, 10).unwrap_or(0) as usize;
-        if header_len < 33 || record_len < 2 {
+        if header_len < 33 || header_len > bytes.len() || record_len < 2 {
             bail!("dbf: implausible header ({header_len}/{record_len})");
         }
         let mut fields = Vec::new();
         let mut at = 32usize;
         let mut offset = 1usize; // first byte of a record is the delete flag
-        while at + 32 <= header_len && bytes.get(at) != Some(&0x0D) {
+        while at + 32 <= header_len && at + 32 <= bytes.len() && bytes.get(at) != Some(&0x0D) {
             let name_bytes = &bytes[at..at + 11];
             let name = name_bytes
                 .iter()
@@ -493,22 +550,34 @@ impl Dbf {
                 .collect::<String>();
             let len = bytes[at + 16] as usize;
             fields.push((name, offset, len));
-            offset += len;
+            offset = offset.saturating_add(len);
             at += 32;
         }
-        let records = (0..n_records)
-            .filter_map(|i| {
-                let start = header_len + i * record_len;
-                let rec = bytes.get(start..start + record_len)?;
-                (rec.first() != Some(&b'*')).then(|| rec.to_vec())
-            })
-            .collect();
+        let max_possible = bytes.len().saturating_sub(header_len) / record_len;
+        let count = n_records.min(max_possible);
+        let mut records = Vec::with_capacity(count);
+        for i in 0..count {
+            let Some(start) = i
+                .checked_mul(record_len)
+                .and_then(|o| header_len.checked_add(o))
+            else {
+                break;
+            };
+            let Some(end) = start.checked_add(record_len) else {
+                break;
+            };
+            let Some(rec) = bytes.get(start..end) else {
+                break;
+            };
+            records.push((rec.first() != Some(&b'*')).then(|| rec.to_vec()));
+        }
         Ok(Self { fields, records })
     }
 
     fn value<'a>(&'a self, record: &'a [u8], name: &str) -> Option<&'a str> {
         let (_, offset, len) = self.fields.iter().find(|(n, _, _)| n == name)?;
-        let raw = record.get(*offset..*offset + *len)?;
+        let end = offset.checked_add(*len)?;
+        let raw = record.get(*offset..end)?;
         Some(std::str::from_utf8(raw).unwrap_or_default().trim())
     }
 }
@@ -527,9 +596,17 @@ impl Shp {
         let mut out = Vec::new();
         let mut at = 100usize;
         while at + 8 <= bytes.len() {
-            let content_len =
-                u32::from_be_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize * 2;
-            let body = match bytes.get(at + 8..at + 8 + content_len) {
+            let words = u32::from_be_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+            let Some(content_len) = words.checked_mul(2) else {
+                break;
+            };
+            let Some(body_start) = at.checked_add(8) else {
+                break;
+            };
+            let Some(body_end) = body_start.checked_add(content_len) else {
+                break;
+            };
+            let body = match bytes.get(body_start..body_end) {
                 Some(b) => b,
                 None => break, // truncated final record: keep what parsed
             };
@@ -537,31 +614,45 @@ impl Shp {
             let rings = if shape_type == 5 && body.len() >= 44 {
                 let num_parts = le32(body, 36).unwrap_or(0) as usize;
                 let num_points = le32(body, 40).unwrap_or(0) as usize;
-                let parts_at = 44;
-                let points_at = parts_at + num_parts * 4;
-                let parts: Vec<usize> = (0..num_parts)
-                    .filter_map(|i| le32(body, parts_at + i * 4).map(|v| v as usize))
-                    .collect();
-                let point = |i: usize| -> Option<(f64, f64)> {
-                    let at = points_at + i * 16;
-                    let x = f64::from_le_bytes(body.get(at..at + 8)?.try_into().ok()?);
-                    let y = f64::from_le_bytes(body.get(at + 8..at + 16)?.try_into().ok()?);
-                    (x.is_finite() && y.is_finite()).then_some((x, y))
-                };
-                let mut rings: Vec<Vec<(f64, f64)>> = Vec::new();
-                for (p, &start) in parts.iter().enumerate() {
-                    let end = parts.get(p + 1).copied().unwrap_or(num_points);
-                    let ring: Vec<(f64, f64)> = (start..end).filter_map(point).collect();
-                    if ring.len() >= 3 {
-                        rings.push(ring);
+                let parts_at = 44usize;
+                let valid_len = num_parts
+                    .checked_mul(4)
+                    .and_then(|pb| parts_at.checked_add(pb))
+                    .and_then(|pts_at| {
+                        let pts_bytes = num_points.checked_mul(16)?;
+                        let total = pts_at.checked_add(pts_bytes)?;
+                        (total <= body.len()).then_some(pts_at)
+                    });
+                if let Some(points_at) = valid_len {
+                    let parts: Vec<usize> = (0..num_parts)
+                        .filter_map(|i| le32(body, parts_at + i * 4).map(|v| v as usize))
+                        .collect();
+                    let point = |i: usize| -> Option<(f64, f64)> {
+                        let at = points_at + i * 16;
+                        let x = f64::from_le_bytes(body.get(at..at + 8)?.try_into().ok()?);
+                        let y = f64::from_le_bytes(body.get(at + 8..at + 16)?.try_into().ok()?);
+                        (x.is_finite() && y.is_finite()).then_some((x, y))
+                    };
+                    let mut rings: Vec<Vec<(f64, f64)>> = Vec::new();
+                    for (p, &start) in parts.iter().enumerate() {
+                        let end = parts.get(p + 1).copied().unwrap_or(num_points);
+                        if start > end || end > num_points {
+                            continue;
+                        }
+                        let ring: Vec<(f64, f64)> = (start..end).filter_map(point).collect();
+                        if ring.len() >= 3 {
+                            rings.push(ring);
+                        }
                     }
+                    (!rings.is_empty()).then_some(rings)
+                } else {
+                    None
                 }
-                (!rings.is_empty()).then_some(rings)
             } else {
                 None
             };
             out.push(rings);
-            at += 8 + content_len;
+            at = body_end;
         }
         Ok(out)
     }
@@ -627,11 +718,14 @@ impl ArchiveCrawler {
         let state: CrawlState = std::fs::read_to_string(&state_path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| CrawlState {
-                next: Utc::now().date_naive(),
-                day: Utc::now().date_naive(),
-                done_today: 0,
-                enabled: false,
+            .unwrap_or_else(|| {
+                let today = Utc::now().date_naive();
+                CrawlState {
+                    next: today.pred_opt().unwrap_or(today),
+                    day: today,
+                    done_today: 0,
+                    enabled: false,
+                }
             });
         let cached_days = cached_day_count(&scope_dir(&dir));
         Self {
@@ -684,8 +778,12 @@ impl ArchiveCrawler {
         if std::time::Instant::now() < self.next_allowed {
             return None;
         }
-        // Walk back over days already on disk (resuming from a previous run).
+        // Walk back over days already on disk (resuming from a previous run),
+        // and never freeze today's still-active UTC day.
         let floor = polygon_era_start();
+        if self.state.next >= today {
+            self.state.next = today.pred_opt().unwrap_or(today);
+        }
         let mut skipped = 0;
         while self.state.next >= floor && self.source.day_path(self.state.next).exists() {
             let Some(prev) = self.state.next.pred_opt() else {
@@ -701,6 +799,10 @@ impl ArchiveCrawler {
             self.state.enabled = false;
             self.save();
             return None; // complete
+        }
+        if self.source.day_path(self.state.next).exists() {
+            self.save();
+            return None; // resume skipping on the next tick without burning budget
         }
         let date = self.state.next;
         self.next_allowed = std::time::Instant::now() + self.min_interval;
@@ -807,10 +909,11 @@ mod tests {
 
         let table = Dbf::parse(&bytes).expect("dbf parses");
         assert_eq!(table.records.len(), 1);
-        assert_eq!(table.value(&table.records[0], "WFO"), Some("OUN"));
-        assert_eq!(table.value(&table.records[0], "PHENOM"), Some("TO"));
+        let row = table.records[0].as_deref().expect("active record");
+        assert_eq!(table.value(row, "WFO"), Some("OUN"));
+        assert_eq!(table.value(row, "PHENOM"), Some("TO"));
         assert_eq!(
-            parse_ts(table.value(&table.records[0], "ISSUED").unwrap()).unwrap(),
+            parse_ts(table.value(row, "ISSUED").unwrap()).unwrap(),
             Utc.with_ymd_and_hms(2026, 6, 1, 0, 6, 0).unwrap()
         );
     }

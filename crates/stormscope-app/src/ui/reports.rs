@@ -263,178 +263,227 @@ pub(super) fn mcd_hover_tooltip(ui: &egui::Ui, response: &egui::Response, app: &
 
 /// Detail popup for one storm report: the fields first, then the untouched
 /// product text (what NWS offices actually issued).
-pub fn lsr_detail_window(ctx: &egui::Context, app: &mut StormApp) {
+pub fn lsr_detail_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) {
     let Some(id) = app.state.lsr_detail.clone() else {
         return;
     };
-    let Some(r) = app.state.lsrs.iter().find(|x| x.id == id) else {
+    let Some(r) = app.state.lsrs.iter().find(|x| x.id == id).cloned() else {
         app.state.lsr_detail = None;
         return;
     };
-    let scale = app.sidebar_scale.max(1.0);
+    let fill = cfg!(target_os = "android");
+    let scale = super::big_text_scale(app);
+    let screen = ctx.content_rect().size();
     let size = super::popup_size(ctx, scale, 560.0, 480.0);
     let max_h = super::popup_max_height(ctx, scale);
+    let min_size = egui::vec2(
+        (420.0 * scale).min((screen.x - 24.0).max(200.0)),
+        (220.0 * scale).min((screen.y - 90.0).max(160.0)),
+    );
     let color = report_color(r.kind());
     let mut open = true;
-    egui::Window::new("Storm report")
-        .id(egui::Id::new("stormscope.lsr.detail"))
-        .open(&mut open)
-        .default_size(size)
-        .max_height(max_h)
-        .min_size(egui::vec2(420.0 * scale, 220.0 * scale))
-        .default_pos(super::centered_popup_pos(ctx, size))
-        .resizable(true)
-        .show(ctx, |ui| {
-            super::apply_text_scale(ui, scale);
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(color, egui::RichText::new("●").size(12.0 * scale));
-                ui.heading(&r.event);
-            });
-            let place = if r.city.is_empty() {
-                format!("{}, {}", r.county, r.state)
+    #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
+    let mut close_requested = false;
+    let mut window = egui::Window::new("Storm report")
+        .id(app.window_id("stormscope.lsr.detail"))
+        .default_pos(super::centered_popup_pos(ctx, size));
+    #[cfg(target_os = "android")]
+    if fill {
+        window = window.title_bar(false);
+    }
+    window = if fill {
+        let inset = area.shrink2(egui::vec2(4.0, 8.0));
+        window.fixed_rect(inset).movable(false).resizable(false)
+    } else {
+        window
+            .default_size(size)
+            .max_width((screen.x - 16.0).max(200.0))
+            .max_height(max_h)
+            .min_size(min_size)
+            .resizable(true)
+    };
+    window.open(&mut open).show(ctx, |ui| {
+        #[cfg(target_os = "android")]
+        if fill {
+            close_requested |= super::phone_header(ui, "Storm report");
+        }
+        super::apply_text_scale(ui, scale);
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(color, egui::RichText::new("●").size(12.0 * scale));
+            ui.heading(&r.event);
+        });
+        let place = if r.city.is_empty() {
+            format!("{}, {}", r.county, r.state)
+        } else {
+            format!("{}, {} {}", r.city, r.county, r.state)
+        };
+        let mut meta = vec![place];
+        if !r.magnitude.is_empty() {
+            meta.push(format!("magnitude {}", r.magnitude));
+        }
+        meta.push(format!("{} {}", r.time, r.date));
+        ui.label(egui::RichText::new(meta.join(" · ")).weak());
+        ui.horizontal_wrapped(|ui| {
+            let source = if r.is_spotter() {
+                format!("• trained spotter — {}", r.source)
             } else {
-                format!("{}, {} {}", r.city, r.county, r.state)
+                format!("source: {}", r.source)
             };
-            let mut meta = vec![place];
-            if !r.magnitude.is_empty() {
-                meta.push(format!("magnitude {}", r.magnitude));
-            }
-            meta.push(format!("{} {}", r.time, r.date));
-            ui.label(egui::RichText::new(meta.join(" · ")).weak());
-            ui.horizontal_wrapped(|ui| {
-                let source = if r.is_spotter() {
-                    format!("• trained spotter — {}", r.source)
-                } else {
-                    format!("source: {}", r.source)
-                };
-                ui.label(
-                    egui::RichText::new(source)
-                        .color(if r.is_spotter() {
-                            color
-                        } else {
-                            ui.visuals().weak_text_color()
-                        })
-                        .small(),
-                );
-                ui.label(
-                    egui::RichText::new(format!("NWS {}", r.office))
-                        .weak()
-                        .small(),
-                );
-            });
-            if !r.remarks.is_empty() {
-                ui.label(&r.remarks);
-            }
-            ui.separator();
-
-            // The product as issued (WMO header stripped), scrollable.
-            let scroll_h = (ui.available_height() - 40.0 * scale).max(120.0);
-            egui::ScrollArea::vertical()
-                .max_height(scroll_h)
-                .auto_shrink([false, false])
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                .show(ui, |ui| {
-                    for para in r.display_text().lines() {
-                        if para.trim().is_empty() {
-                            ui.add_space(4.0);
-                        } else {
-                            ui.label(para);
-                        }
-                    }
-                });
             ui.label(
-                egui::RichText::new("source: api.weather.gov — Preliminary Local Storm Report")
+                egui::RichText::new(source)
+                    .color(if r.is_spotter() {
+                        color
+                    } else {
+                        ui.visuals().weak_text_color()
+                    })
+                    .small(),
+            );
+            ui.label(
+                egui::RichText::new(format!("NWS {}", r.office))
                     .weak()
                     .small(),
             );
-            super::fill_popup_height(ui);
         });
-    if !open {
+        if !r.remarks.is_empty() {
+            ui.label(&r.remarks);
+        }
+        ui.separator();
+
+        // The product as issued (WMO header stripped), scrollable.
+        let scroll_h = (ui.available_height() - 40.0 * scale).max(120.0);
+        egui::ScrollArea::vertical()
+            .max_height(scroll_h)
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .show(ui, |ui| {
+                for para in r.display_text().lines() {
+                    if para.trim().is_empty() {
+                        ui.add_space(4.0);
+                    } else {
+                        ui.label(para);
+                    }
+                }
+            });
+        ui.label(
+            egui::RichText::new("source: api.weather.gov — Preliminary Local Storm Report")
+                .weak()
+                .small(),
+        );
+        if !fill {
+            super::fill_popup_height(ui);
+        }
+    });
+    if !open || close_requested {
         app.state.lsr_detail = None;
     }
 }
 
 /// Detail popup for one mesoscale discussion: the operational fields, then
 /// the full SPC text.
-pub fn mcd_detail_window(ctx: &egui::Context, app: &mut StormApp) {
+pub fn mcd_detail_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) {
     let Some(number) = app.state.mcd_detail else {
         return;
     };
-    let Some(m) = app.state.mcds.iter().find(|m| m.number == number) else {
+    let Some(m) = app.state.mcds.iter().find(|m| m.number == number).cloned() else {
         app.state.mcd_detail = None;
         return;
     };
-    let scale = app.sidebar_scale.max(1.0);
+    let fill = cfg!(target_os = "android");
+    let scale = super::big_text_scale(app);
+    let screen = ctx.content_rect().size();
     let size = super::popup_size(ctx, scale, 600.0, 520.0);
     let max_h = super::popup_max_height(ctx, scale);
+    let min_size = egui::vec2(
+        (420.0 * scale).min((screen.x - 24.0).max(200.0)),
+        (220.0 * scale).min((screen.y - 90.0).max(160.0)),
+    );
     let mut open = true;
-    egui::Window::new(format!("Mesoscale Discussion {}", m.number))
-        .id(egui::Id::new("stormscope.mcd.detail"))
-        .open(&mut open)
-        .default_size(size)
-        .max_height(max_h)
-        .min_size(egui::vec2(420.0 * scale, 220.0 * scale))
-        .default_pos(super::centered_popup_pos(ctx, size))
-        .resizable(true)
-        .show(ctx, |ui| {
-            super::apply_text_scale(ui, scale);
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(mcd_color(), egui::RichText::new("●").size(12.0 * scale));
-                ui.heading(&m.headline());
-            });
-            let mut meta = Vec::new();
-            if !m.concerning.is_empty() {
-                meta.push(m.concerning.clone());
-            }
-            if !m.valid.is_empty() {
-                meta.push(format!("valid {}", m.valid));
-            }
-            if !m.watch_prob.is_empty() {
-                meta.push(format!("watch chance {}", m.watch_prob));
-            }
-            if !meta.is_empty() {
-                ui.label(egui::RichText::new(meta.join(" · ")).weak());
-            }
-            ui.horizontal_wrapped(|ui| {
-                if !m.forecaster.is_empty() {
-                    ui.label(
-                        egui::RichText::new(format!("by {}", m.forecaster))
-                            .weak()
-                            .small(),
-                    );
-                }
-                if !m.offices.is_empty() {
-                    ui.label(
-                        egui::RichText::new(format!("to {}", m.offices.join(", ")))
-                            .weak()
-                            .small(),
-                    );
-                }
-            });
-            ui.separator();
-
-            let scroll_h = (ui.available_height() - 40.0 * scale).max(120.0);
-            egui::ScrollArea::vertical()
-                .max_height(scroll_h)
-                .auto_shrink([false, false])
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                .show(ui, |ui| {
-                    for para in m.text.lines() {
-                        if para.trim().is_empty() {
-                            ui.add_space(4.0);
-                        } else {
-                            ui.label(para);
-                        }
-                    }
-                });
-            ui.label(
-                egui::RichText::new("source: spc.noaa.gov/products/md")
-                    .weak()
-                    .small(),
-            );
-            super::fill_popup_height(ui);
+    #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
+    let mut close_requested = false;
+    let title = format!("Mesoscale Discussion {}", m.number);
+    let mut window = egui::Window::new(&title)
+        .id(app.window_id("stormscope.mcd.detail"))
+        .default_pos(super::centered_popup_pos(ctx, size));
+    #[cfg(target_os = "android")]
+    if fill {
+        window = window.title_bar(false);
+    }
+    window = if fill {
+        let inset = area.shrink2(egui::vec2(4.0, 8.0));
+        window.fixed_rect(inset).movable(false).resizable(false)
+    } else {
+        window
+            .default_size(size)
+            .max_width((screen.x - 16.0).max(200.0))
+            .max_height(max_h)
+            .min_size(min_size)
+            .resizable(true)
+    };
+    window.open(&mut open).show(ctx, |ui| {
+        #[cfg(target_os = "android")]
+        if fill {
+            close_requested |= super::phone_header(ui, &title);
+        }
+        super::apply_text_scale(ui, scale);
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(mcd_color(), egui::RichText::new("●").size(12.0 * scale));
+            ui.heading(&m.headline());
         });
-    if !open {
+        let mut meta = Vec::new();
+        if !m.concerning.is_empty() {
+            meta.push(m.concerning.clone());
+        }
+        if !m.valid.is_empty() {
+            meta.push(format!("valid {}", m.valid));
+        }
+        if !m.watch_prob.is_empty() {
+            meta.push(format!("watch chance {}", m.watch_prob));
+        }
+        if !meta.is_empty() {
+            ui.label(egui::RichText::new(meta.join(" · ")).weak());
+        }
+        ui.horizontal_wrapped(|ui| {
+            if !m.forecaster.is_empty() {
+                ui.label(
+                    egui::RichText::new(format!("by {}", m.forecaster))
+                        .weak()
+                        .small(),
+                );
+            }
+            if !m.offices.is_empty() {
+                ui.label(
+                    egui::RichText::new(format!("to {}", m.offices.join(", ")))
+                        .weak()
+                        .small(),
+                );
+            }
+        });
+        ui.separator();
+
+        let scroll_h = (ui.available_height() - 40.0 * scale).max(120.0);
+        egui::ScrollArea::vertical()
+            .max_height(scroll_h)
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .show(ui, |ui| {
+                for para in m.text.lines() {
+                    if para.trim().is_empty() {
+                        ui.add_space(4.0);
+                    } else {
+                        ui.label(para);
+                    }
+                }
+            });
+        ui.label(
+            egui::RichText::new("source: spc.noaa.gov/products/md")
+                .weak()
+                .small(),
+        );
+        if !fill {
+            super::fill_popup_height(ui);
+        }
+    });
+    if !open || close_requested {
         app.state.mcd_detail = None;
     }
 }

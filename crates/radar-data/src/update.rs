@@ -82,26 +82,75 @@ pub fn check_latest(current: &str, asset_suffix: &str) -> Result<Option<UpdateIn
     }))
 }
 
+fn is_allowed_update_url(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host == "github.com"
+        || host == "api.github.com"
+        || host.ends_with(".github.com")
+        || host == "githubusercontent.com"
+        || host.ends_with(".githubusercontent.com")
+}
+
+fn valid_filename_component(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+}
+
 /// Download an update asset into the app cache and return its path. The magic
 /// check stops an HTML error page or truncated file from being handed to an
 /// installer.
 pub fn download_asset(url: &str, version: &str, suffix: &str) -> Result<PathBuf> {
+    if !valid_filename_component(version) || !valid_filename_component(suffix) {
+        bail!("invalid update filename component");
+    }
+    let parsed = reqwest::Url::parse(url).context("parsing the update URL")?;
+    if !is_allowed_update_url(&parsed) {
+        bail!("refusing to download update from untrusted URL");
+    }
     let dir = crate::cache::DiskCache::default_root().join("updates");
     std::fs::create_dir_all(&dir).context("creating the update directory")?;
     let path = dir.join(format!("stormscope-{version}-{suffix}"));
+    let redirect = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            attempt.error("too many redirects")
+        } else if !is_allowed_update_url(attempt.url()) {
+            attempt.error("redirect to untrusted host or non-HTTPS URL")
+        } else {
+            attempt.follow()
+        }
+    });
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(300))
+        .redirect(redirect)
         .user_agent(USER_AGENT)
         .build()
         .context("building the update download client")?;
     let response = client
-        .get(url)
+        .get(parsed)
         .send()
         .context("downloading the update asset")?;
     if !response.status().is_success() {
         bail!("update download failed (HTTP {})", response.status());
     }
+    let expected_len = response.content_length();
     let bytes = response.bytes().context("reading the update asset")?;
+    if let Some(expected) = expected_len
+        && bytes.len() as u64 != expected
+    {
+        bail!(
+            "update download truncated ({} of {} bytes)",
+            bytes.len(),
+            expected
+        );
+    }
     let valid_magic = if suffix.ends_with(".apk") {
         bytes.starts_with(b"PK\x03\x04")
     } else if suffix.ends_with(".exe") {
@@ -114,14 +163,24 @@ pub fn download_asset(url: &str, version: &str, suffix: &str) -> Result<PathBuf>
     if bytes.len() < 1_000_000 || !valid_magic {
         bail!("the downloaded file is not a valid installer");
     }
-    std::fs::write(&path, &bytes).context("writing the update to the cache")?;
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        ".stormscope-{version}-{suffix}.{}.{seq}.part",
+        std::process::id()
+    ));
+    if let Err(e) = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).context("writing the update to the cache");
+    }
     Ok(path)
 }
 
-/// Compare dotted numeric versions (`1.5.10` > `1.5.9`).
+/// Compare dotted numeric versions (`1.5.10` > `1.5.9`), treating prereleases
+/// (`-beta`, `-rc.1`) as older than their matching final release.
 fn is_newer(candidate: &str, current: &str) -> bool {
-    let a = version_parts(candidate);
-    let b = version_parts(current);
+    let (a, a_pre) = version_parts(candidate);
+    let (b, b_pre) = version_parts(current);
     let n = a.len().max(b.len());
     for i in 0..n {
         let x = a.get(i).copied().unwrap_or(0);
@@ -130,15 +189,25 @@ fn is_newer(candidate: &str, current: &str) -> bool {
             return x > y;
         }
     }
-    false
+    // Equal numeric core: a final release is newer than a prerelease.
+    match (a_pre, b_pre) {
+        (None, Some(_)) => true,
+        (Some(_), None) => false,
+        (Some(ap), Some(bp)) => ap > bp,
+        (None, None) => false,
+    }
 }
 
-fn version_parts(version: &str) -> Vec<u64> {
+fn version_parts(version: &str) -> (Vec<u64>, Option<&str>) {
     // Cargo only accepts three-part semver, so a hotfix release is built as
-    // `1.9.7+1` but tagged `1.9.7.1`. Treat the build metadata as the fourth
-    // dotted component, otherwise the app offers to update to itself.
-    version
-        .trim_start_matches('v')
+    // `1.9.7+1` but tagged `1.9.7.1`. Strip any `-prerelease` before splitting
+    // on `.` so `1.5.11-rc.1` does not parse as a 4th numeric component.
+    let trimmed = version.trim().trim_start_matches('v');
+    let (core, pre) = match trimmed.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (trimmed, None),
+    };
+    let nums = core
         .replace('+', ".")
         .split('.')
         .map(|part| {
@@ -148,7 +217,8 @@ fn version_parts(version: &str) -> Vec<u64> {
                 .parse()
                 .unwrap_or(0)
         })
-        .collect()
+        .collect();
+    (nums, pre)
 }
 
 #[cfg(test)]

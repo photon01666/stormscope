@@ -26,7 +26,7 @@ use radar_render::MapView;
 const MIN_ZOOM: f64 = 3.0;
 const MAX_ZOOM: f64 = 12.0;
 
-pub fn map(ui: &mut egui::Ui, app: &mut StormApp) {
+pub fn map(ui: &mut egui::Ui, app: &mut StormApp) -> egui::Response {
     // --- Interaction -----------------------------------------------------
     // The tile layer derives the viewport rect from the current cursor and
     // registers a hover widget over it; that same rect is reused for pan/zoom
@@ -561,15 +561,19 @@ pub fn map(ui: &mut egui::Ui, app: &mut StormApp) {
             #[cfg(target_os = "android")]
             let pinch = (1.0 + (pinch - 1.0) * 0.16).clamp(0.90, 1.10);
             let zd = pinch as f64;
-            if zd != 1.0 {
-                z *= zd;
+            if zd > 0.0 && (zd - 1.0).abs() > 1e-6 {
+                z += zd.log2();
             }
             if wheel != 0.0 {
                 z += wheel as f64 * 0.0025;
             }
             if (z - app.state.view.zoom).abs() > f64::EPSILON {
-                // Keep the point under the pointer stationary.
-                zoom_view(&mut app.state.view, view, z, anchor);
+                // Keep the point under the pointer stationary using the post-pan
+                // view, and drop any active drag anchor so a simultaneous drag
+                // does not snap back to the pre-zoom view.
+                let cur_view = app.state.view;
+                zoom_view(&mut app.state.view, cur_view, z, anchor);
+                app.map_drag_start = None;
             }
         }
     }
@@ -621,8 +625,9 @@ pub fn map(ui: &mut egui::Ui, app: &mut StormApp) {
     // to the next warning in a stack, the highlight and the tooltip should
     // agree with the details that opened.
     if let (Some(p), Some((at, ids, idx))) = (map_pointer, app.map_alert_cycle.as_ref()) {
+        let vp = egui::pos2(p.x - rect.min.x, p.y - rect.min.y);
         if ids.as_slice() == map_stack.as_slice()
-            && at.distance(p) <= STACK_CLICK_PX
+            && at.distance(vp) <= STACK_CLICK_PX
             && *idx < map_stack.len()
         {
             map_stack.rotate_left(*idx);
@@ -742,7 +747,7 @@ pub fn map(ui: &mut egui::Ui, app: &mut StormApp) {
         && app.state.totals_hover.is_none()
         && app.state.mcd_hover.is_none()
     {
-        response.hover_pos().and_then(|p| {
+        map_pointer.and_then(|p| {
             let (cx, cy) = viewport_pos(rect, p);
             let (lon, lat) = view.view_px_to_lonlat(cx, cy);
             wpc_border_at(app, &view, lon, lat, WPC_EDGE_PX)
@@ -771,7 +776,7 @@ pub fn map(ui: &mut egui::Ui, app: &mut StormApp) {
         && app.state.mcd_hover.is_none()
         && app.state.show_outlook
     {
-        response.hover_pos().and_then(|p| {
+        map_pointer.and_then(|p| {
             // A label names its own boundary, so hovering the text lights
             // that outline even where the thin line is a few pixels away.
             if let Some(hit) = app
@@ -821,7 +826,7 @@ pub fn map(ui: &mut egui::Ui, app: &mut StormApp) {
         && app.state.totals_hover.is_none()
         && app.state.mcd_hover.is_none()
     {
-        response.hover_pos().and_then(|p| {
+        map_pointer.and_then(|p| {
             let (cx, cy) = viewport_pos(rect, p);
             let (lon, lat) = view.view_px_to_lonlat(cx, cy);
             pwpf_at(app, lon, lat)
@@ -1140,6 +1145,8 @@ pub fn map(ui: &mut egui::Ui, app: &mut StormApp) {
                                     rt.ox = ox0;
                                     rt.oy = oy0;
                                     rt.zoom = view.zoom;
+                                    rt.width_px = view.width_px;
+                                    rt.height_px = view.height_px;
                                 }
                                 None => {
                                     let tex = ui.ctx().load_texture(
@@ -1154,6 +1161,8 @@ pub fn map(ui: &mut egui::Ui, app: &mut StormApp) {
                                         ox: ox0,
                                         oy: oy0,
                                         zoom: view.zoom,
+                                        width_px: view.width_px,
+                                        height_px: view.height_px,
                                     });
                                 }
                             }
@@ -1198,6 +1207,8 @@ pub fn map(ui: &mut egui::Ui, app: &mut StormApp) {
                             }
                         } else {
                             app.radar_pending = Some(sig);
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(50));
                         }
                     }
                     if let Some(rt) = &app.radar_tex {
@@ -1236,8 +1247,8 @@ pub fn map(ui: &mut egui::Ui, app: &mut StormApp) {
                                 (tile_resp.rect.min.y as f64 + s * rt.oy - oy_now) as f32,
                             );
                             let size = egui::vec2(
-                                (tile_resp.rect.width() as f64 * s) as f32,
-                                (tile_resp.rect.height() as f64 * s) as f32,
+                                (rt.width_px as f64 * s) as f32,
+                                (rt.height_px as f64 * s) as f32,
                             );
                             painter.image(
                                 rt.handle.id(),
@@ -1401,6 +1412,9 @@ pub fn map(ui: &mut egui::Ui, app: &mut StormApp) {
         response.hover_pos().and_then(|p| {
             let site = radar_core::sites::site(&app.state.site_id)?;
             let volume = app.state.display_volume()?;
+            let melting_volume = app
+                .state
+                .display_volume_for(radar_core::Moment::MeltingLayer);
             let (cx, cy) = viewport_pos(rect, p);
             let (lon, lat) = view.view_px_to_lonlat(cx, cy);
             let min_value = match app.state.moment {
@@ -1411,6 +1425,7 @@ pub fn map(ui: &mut egui::Ui, app: &mut StormApp) {
             };
             map_probe_at(
                 &volume,
+                melting_volume.as_deref(),
                 app.state.moment,
                 app.state.tilt_deg,
                 site.latitude,
@@ -1470,6 +1485,29 @@ pub fn map(ui: &mut egui::Ui, app: &mut StormApp) {
     if app.state.loop_state == crate::state::LoopState::Playing {
         ui.ctx().request_repaint();
     }
+    response
+}
+
+/// Format a radar moment's numeric value with precision appropriate to its
+/// scale (e.g. two decimals for CC, one for ZDR/KDP/snowfall/melting layer).
+pub(super) fn format_moment_value(moment: radar_core::Moment, value: f32) -> String {
+    if let Some(label) = moment.value_label(value) {
+        return format!("{} {label}", moment.label());
+    }
+    let num = match moment {
+        radar_core::Moment::CorrelationCoefficient => format!("{value:.2}"),
+        radar_core::Moment::DifferentialReflectivity
+        | radar_core::Moment::SpecificDifferentialPhase
+        | radar_core::Moment::SnowRate
+        | radar_core::Moment::MeltingLayer => format!("{value:.1}"),
+        _ => format!("{value:.0}"),
+    };
+    let unit = moment.unit();
+    if unit.is_empty() {
+        format!("{} {num}", moment.label())
+    } else {
+        format!("{} {num} {unit}", moment.label())
+    }
 }
 
 /// What the map's hover probe reads at one point: the displayed product's
@@ -1508,10 +1546,7 @@ impl MapProbe {
         let unit = moment.unit();
         let mut out = Vec::with_capacity(4);
         if let Some(value) = self.value {
-            let value_text = match moment.value_label(value) {
-                Some(label) => format!("{} {label}", moment.label()),
-                None => format!("{} {:.0} {}", moment.label(), value, unit),
-            };
+            let value_text = format_moment_value(moment, value);
             out.push(format!("{value_text} · {:.1}°", self.elev_deg));
             if moment == radar_core::Moment::SnowRate
                 && let Some(dbz) = self.dbz
@@ -1562,6 +1597,7 @@ impl MapProbe {
 #[allow(clippy::too_many_arguments)]
 fn map_probe_at(
     volume: &radar_core::Volume,
+    melting_volume: Option<&radar_core::Volume>,
     moment: radar_core::Moment,
     tilt_deg: f32,
     site_lat: f64,
@@ -1580,23 +1616,28 @@ fn map_probe_at(
             s.elevation_deg
         }
     };
-    let si = volume.sweep_index_for_tilt_moment(tilt_deg, moment)?;
-    let sweep = &volume.sweeps[si];
-    let md = sweep.moment(moment)?;
-    // The displayed tilt's own gate.
-    let elev_deg = elevation(sweep);
-    let height_km = radar_core::sampling::beam_height_km(range_km as f32, elev_deg);
-    let slant_km = (range_km as f32).hypot(height_km);
     let table = radar_render::ColorTable::for_moment(moment);
-    let ray = radar_core::sampling::nearest_ray_index(&sweep.azimuths_deg, bearing_deg as f32)?;
-    let gate = radar_core::sampling::gate_index_at_slant(md, slant_km)?;
-    // The rasterizer's rule for "this pixel is drawn": the color table's own
-    // floor, the Min dBZ filter, and the table's alpha at that value. Below
-    // any of them the map shows basemap, so there is no echo value.
-    let value = md.value(ray, gate).filter(|v| {
-        let thresh = table.range().0.max(min_value);
-        v.is_finite() && *v >= thresh && table.map(*v)[3] != 0
-    });
+    let mut elev_deg = tilt_deg;
+    let mut height_km = radar_core::sampling::beam_height_km(range_km as f32, elev_deg);
+    let value = volume
+        .sweep_index_for_tilt_moment(tilt_deg, moment)
+        .and_then(|si| {
+            let sweep = &volume.sweeps[si];
+            let md = sweep.moment(moment)?;
+            elev_deg = elevation(sweep);
+            height_km = radar_core::sampling::beam_height_km(range_km as f32, elev_deg);
+            let slant_km = (range_km as f32).hypot(height_km);
+            let ray =
+                radar_core::sampling::nearest_ray_index(&sweep.azimuths_deg, bearing_deg as f32)?;
+            let gate = radar_core::sampling::gate_index_at_slant(md, slant_km)?;
+            // The rasterizer's rule for "this pixel is drawn": the color table's
+            // own floor, the Min dBZ filter, and the table's alpha at that value.
+            // Below any of them the map shows basemap, so there is no echo value.
+            md.value(ray, gate).filter(|v| {
+                let thresh = table.range().0.max(min_value);
+                v.is_finite() && *v >= thresh && table.map(*v)[3] != 0
+            })
+        });
 
     // Snowfall rate is derived from the lowest reflectivity cut. Show that
     // native dBZ too, so the probe answers both "how hard is it snowing?"
@@ -1630,7 +1671,8 @@ fn map_probe_at(
     // The 0 °C overlay answers on hover whatever product is selected: it is
     // on screen, so it should be readable without switching to MELT.
     let melting_kft = if want_melting {
-        volume
+        melting_volume
+            .unwrap_or(volume)
             .sweeps
             .iter()
             .find(|s| s.moment(radar_core::Moment::MeltingLayer).is_some())
@@ -1876,7 +1918,10 @@ fn measure_interaction(
     if response.dragged() {
         match app.state.measure_drag {
             Some(MeasureDrag::End(end)) => {
-                if let Some(hp) = response.hover_pos() {
+                if let Some(hp) = response
+                    .interact_pointer_pos()
+                    .or_else(|| response.hover_pos())
+                {
                     let (cx, cy) = viewport_pos(rect, hp);
                     let p = snap(cx, cy);
                     match end {
@@ -2323,10 +2368,12 @@ fn draw_dbz_crosshair(
     let mut lines = Vec::new();
     if let (Some(site), Some(volume)) = (
         radar_core::sites::site(&app.state.site_id),
-        app.state.display_volume(),
+        app.state
+            .display_volume_for(radar_core::Moment::Reflectivity),
     ) {
         if let Some(read) = map_probe_at(
             &volume,
+            Some(&volume),
             radar_core::Moment::Reflectivity,
             app.state.tilt_deg,
             site.latitude,
@@ -2643,7 +2690,7 @@ fn futurecast_texture_key(
     frame: &std::sync::Arc<radar_data::futurecast::Frame>,
     type_mode: bool,
 ) -> usize {
-    (std::sync::Arc::as_ptr(frame) as usize) * 2 + usize::from(type_mode)
+    (std::sync::Arc::as_ptr(frame) as usize).wrapping_mul(2) ^ usize::from(type_mode)
 }
 
 /// Convert one quantized FutureCast frame to RGBA once. In normal mode this
@@ -2974,7 +3021,7 @@ fn model_field_texture(
 
 pub(crate) fn model_field_rgba(kind: radar_data::HrrrFieldKind, value: f32) -> [u8; 4] {
     use radar_data::HrrrFieldKind;
-    if !value.is_finite() || value < 0.0 {
+    if !value.is_finite() || value <= 0.0 {
         return [0, 0, 0, 0];
     }
     if kind == HrrrFieldKind::Qpf {
@@ -3032,7 +3079,10 @@ fn draw_melting_layer(painter: &egui::Painter, origin: egui::Pos2, view: &MapVie
     if !app.state.show_melting_layer {
         return;
     }
-    let Some(volume) = app.state.display_volume() else {
+    let Some(volume) = app
+        .state
+        .display_volume_for(radar_core::Moment::MeltingLayer)
+    else {
         return;
     };
     let Some(site) = radar_core::sites::site(&app.state.site_id) else {
@@ -3980,11 +4030,12 @@ fn draw_pwpf(
             let Some(texture) = app.state.pwpf_tex.as_ref() else {
                 return;
             };
+            let alpha = (app.state.pwpf_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
             painter.image(
                 texture.id(),
                 rect,
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
+                egui::Color32::from_white_alpha(alpha),
             );
         }
     }
@@ -4604,6 +4655,9 @@ pub(super) fn triangulate(rings: &[Vec<egui::Pos2>], color: egui::Color32) -> Op
             pts = &pts[..pts.len() - 1];
         }
         if pts.len() < 3 {
+            if i == 0 {
+                return None;
+            }
             continue;
         }
         if i > 0 {
@@ -5015,11 +5069,12 @@ pub(super) fn compass16(deg: f64) -> &'static str {
 
 /// ETA countdown text (`14 min`, `2h 05m`).
 pub(super) fn fmt_eta(minutes: f64) -> String {
-    if minutes < 90.0 {
-        format!("{} min", minutes.round().max(0.0) as i64)
+    let total = minutes.round().max(0.0) as i64;
+    if total < 90 {
+        format!("{total} min")
     } else {
-        let h = (minutes / 60.0).floor() as i64;
-        let m = (minutes % 60.0).round() as i64;
+        let h = total / 60;
+        let m = total % 60;
         format!("{h}h {m:02}m")
     }
 }
@@ -6138,7 +6193,7 @@ pub(super) fn outlook_border_at<'a>(
     let (px, py) = view.lonlat_to_view_px(lon, lat);
     let mut best: Option<(&radar_core::outlooks::OutlookFeature, f64)> = None;
     for f in &o.features {
-        if f.risk_level().is_none() && f.dn != 2 {
+        if !o.ty.is_probability() && f.risk_level().is_none() && f.dn != 2 {
             continue;
         }
         let mut nearest = f64::INFINITY;
@@ -6162,9 +6217,20 @@ pub(super) fn outlook_border_at<'a>(
         if nearest > tolerance_px {
             continue;
         }
-        let level = f.risk_level().unwrap_or(0);
+        let level: u16 = if o.ty.is_probability() {
+            f.dn
+        } else {
+            u16::from(f.risk_level().unwrap_or(0))
+        };
         let better = match best {
-            Some((bf, bd)) => (level, -nearest) > (bf.risk_level().unwrap_or(0), -bd),
+            Some((bf, bd)) => {
+                let best_level = if o.ty.is_probability() {
+                    bf.dn
+                } else {
+                    u16::from(bf.risk_level().unwrap_or(0))
+                };
+                (level, -nearest) > (best_level, -bd)
+            }
             None => true,
         };
         if better {
@@ -6733,6 +6799,7 @@ fn draw_lightning(painter: &egui::Painter, origin: egui::Pos2, view: &MapView, a
     }
     if app.state.lightning_density {
         draw_lightning_density(painter, origin, view, app);
+        return;
     }
     let now = chrono::Utc::now();
     let time = painter.ctx().input(|i| i.time) as f32;
@@ -6929,17 +6996,7 @@ fn marker_popup(ui: &egui::Ui, app: &mut StormApp) {
         app.state.text_focus_text = app.state.pending_marker_label.clone();
     }
 
-    if to_save {
-        let name = app.state.pending_marker_label.trim().to_string();
-        if !name.is_empty() {
-            if let Some(m) = app.state.markers.get_mut(idx) {
-                m.label = name;
-            }
-            app.state.persist_markers();
-            app.state.pending_marker = None;
-            app.state.pending_marker_label.clear();
-        }
-    } else if to_delete {
+    if to_delete {
         if idx < app.state.markers.len() {
             app.state.markers.remove(idx);
         }
@@ -6949,6 +7006,16 @@ fn marker_popup(ui: &egui::Ui, app: &mut StormApp) {
     } else if to_cancel {
         app.state.pending_marker = None;
         app.state.pending_marker_label.clear();
+    } else if to_save {
+        let name = app.state.pending_marker_label.trim().to_string();
+        if !name.is_empty() {
+            if let Some(m) = app.state.markers.get_mut(idx) {
+                m.label = name;
+            }
+            app.state.persist_markers();
+            app.state.pending_marker = None;
+            app.state.pending_marker_label.clear();
+        }
     }
 }
 
@@ -7166,6 +7233,7 @@ mod tests {
 
         let read = map_probe_at(
             &vol,
+            None,
             radar_core::Moment::Reflectivity,
             0.5,
             slat,
@@ -7199,6 +7267,7 @@ mod tests {
         // Weak returns past the core: the value says so, it is not "nothing".
         let far = map_probe_at(
             &vol,
+            None,
             radar_core::Moment::Reflectivity,
             0.5,
             slat,
@@ -7215,6 +7284,7 @@ mod tests {
         assert!(
             map_probe_at(
                 &vol,
+                None,
                 radar_core::Moment::Reflectivity,
                 0.5,
                 slat,
@@ -7231,6 +7301,7 @@ mod tests {
         assert!(
             map_probe_at(
                 &vol,
+                None,
                 radar_core::Moment::Reflectivity,
                 0.5,
                 slat,
@@ -7281,6 +7352,7 @@ mod tests {
         // exists at the probe's own gate; want_melting=true must still answer.
         let with_level = map_probe_at(
             &melt_vol,
+            None,
             radar_core::Moment::Reflectivity,
             0.5,
             slat,
@@ -7304,6 +7376,7 @@ mod tests {
         assert!(
             map_probe_at(
                 &melt_vol,
+                None,
                 radar_core::Moment::Reflectivity,
                 0.5,
                 slat,
@@ -7321,6 +7394,7 @@ mod tests {
         assert!(
             map_probe_at(
                 &vol,
+                None,
                 radar_core::Moment::Velocity,
                 0.5,
                 slat,
@@ -7723,7 +7797,84 @@ mod tests {
         assert_eq!(fmt_eta(0.4), "0 min");
         assert_eq!(fmt_eta(14.2), "14 min");
         assert_eq!(fmt_eta(89.0), "89 min");
+        assert_eq!(fmt_eta(119.8), "2h 00m");
         assert_eq!(fmt_eta(125.0), "2h 05m");
+    }
+
+    #[test]
+    fn moment_value_formatting_preserves_small_range_precision() {
+        assert_eq!(
+            format_moment_value(radar_core::Moment::CorrelationCoefficient, 0.94),
+            "CC 0.94"
+        );
+        assert_eq!(
+            format_moment_value(radar_core::Moment::DifferentialReflectivity, 1.5),
+            "ZDR 1.5 dB"
+        );
+        assert_eq!(
+            format_moment_value(radar_core::Moment::SpecificDifferentialPhase, 2.3),
+            "KDP 2.3 deg/km"
+        );
+        assert_eq!(
+            format_moment_value(radar_core::Moment::Reflectivity, 52.4),
+            "REF 52 dBZ"
+        );
+    }
+
+    #[test]
+    fn model_field_zero_is_transparent_and_probability_outlooks_are_clickable() {
+        assert_eq!(model_field_rgba(radar_data::HrrrFieldKind::Cape, 0.0)[3], 0);
+        assert_eq!(
+            model_field_rgba(radar_data::HrrrFieldKind::Shear, 0.0)[3],
+            0
+        );
+        assert!(model_field_rgba(radar_data::HrrrFieldKind::Cape, 500.0)[3] > 0);
+
+        // Degenerate exterior ring must not promote a hole ring to exterior.
+        let deg_outer = vec![
+            egui::pos2(0.0, 0.0),
+            egui::pos2(1.0, 0.0),
+            egui::pos2(0.0, 0.0),
+        ];
+        let hole = vec![
+            egui::pos2(2.0, 2.0),
+            egui::pos2(5.0, 2.0),
+            egui::pos2(5.0, 5.0),
+            egui::pos2(2.0, 5.0),
+        ];
+        assert!(triangulate(&[deg_outer, hole], egui::Color32::RED).is_none());
+
+        // Probability outlooks (Tornado 10%) must be hit-testable on their border.
+        let o = radar_core::outlooks::Outlook {
+            day: 1,
+            ty: radar_core::outlooks::OutlookType::Tornado,
+            issue: None,
+            valid: None,
+            expire: None,
+            forecaster: "SPC".into(),
+            features: vec![radar_core::outlooks::OutlookFeature {
+                dn: 10,
+                label: "0.10".into(),
+                name: "10%".into(),
+                stroke: [255, 255, 0],
+                fill: [255, 255, 0],
+                polygons: vec![vec![vec![
+                    (-98.0, 34.0),
+                    (-96.0, 34.0),
+                    (-96.0, 36.0),
+                    (-98.0, 36.0),
+                ]]],
+            }],
+        };
+        let v = MapView {
+            center_lat: 35.0,
+            center_lon: -97.0,
+            zoom: 8.0,
+            width_px: 800.0,
+            height_px: 600.0,
+        };
+        let hit = outlook_border_at(&o, &v, -98.0, 35.0, 8.0).expect("tornado prob border hit");
+        assert_eq!(hit.dn, 10);
     }
 
     #[test]

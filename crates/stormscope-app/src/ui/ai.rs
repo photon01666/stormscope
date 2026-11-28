@@ -387,6 +387,7 @@ fn settings_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) {
                     });
                     if ui.small_button("Clear Gemini key").clicked() {
                         app.state.gemini_api_key.clear();
+                        save = true;
                     }
                     if !app.state.gemini_api_key.trim().is_empty()
                         && ui
@@ -503,17 +504,21 @@ fn report_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) {
     // height put the bottom edge against the constrain rect on a laptop
     // display, so the first downward drag snapped back. 42 % is a compact
     // starting size that can still be dragged much taller.
+    let max_x = (screen.x * 0.92).max(200.0);
+    let max_y = (screen.y * 0.92).max(180.0);
+    let min_x = 380.0f32.min(max_x);
+    let min_y = 280.0f32.min(max_y);
     let size = egui::vec2(
-        (screen.x * 0.31).clamp(420.0, 640.0),
-        (screen.y * 0.42).clamp(300.0, 520.0),
+        (screen.x * 0.31).clamp(min_x, 640.0f32.max(min_x)),
+        (screen.y * 0.42).clamp(min_y, 520.0f32.max(min_y)),
     );
     let mut window_size = if app.state.ai_window_size.x > 1.0 {
         app.state.ai_window_size
     } else {
         size
     };
-    window_size.x = window_size.x.clamp(380.0, screen.x * 0.92);
-    window_size.y = window_size.y.clamp(280.0, screen.y * 0.92);
+    window_size.x = window_size.x.clamp(min_x, max_x);
+    window_size.y = window_size.y.clamp(min_y, max_y);
     app.state.ai_window_size = window_size;
     let mut open = app.state.ai_open;
     #[cfg_attr(target_os = "android", allow(unused_mut))]
@@ -1330,8 +1335,10 @@ fn resize_grips(ui: &mut egui::Ui, app: &mut StormApp) {
                     size.x += delta.x;
                 }
                 let screen = ui.ctx().content_rect().size();
-                size.x = size.x.clamp(380.0, screen.x * 0.92);
-                size.y = size.y.clamp(280.0, screen.y * 0.92);
+                let max_x = (screen.x * 0.92).max(200.0);
+                let max_y = (screen.y * 0.92).max(180.0);
+                size.x = size.x.clamp(380.0f32.min(max_x), max_x);
+                size.y = size.y.clamp(280.0f32.min(max_y), max_y);
                 app.state.ai_window_size = size;
             }
         } else {

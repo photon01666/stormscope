@@ -8,12 +8,15 @@ meta = json.loads(subprocess.run(
     ["cargo", "metadata", "--format-version", "1"],
     capture_output=True, text=True, check=True).stdout)
 
+workspace_ids = set(meta.get("workspace_members", []))
 by = collections.defaultdict(list)
 for p in meta["packages"]:
+    if p.get("id") in workspace_ids:
+        continue
     lic = p.get("license") or "(declared per crate)"
     by[lic].append(f"{p['name']} {p['version']}")
 
-total = len(meta["packages"])
+total = sum(len(v) for v in by.values())
 notable = {
     "egui", "eframe", "wgpu", "winit", "reqwest", "tokio", "image", "serde",
     "chrono", "nexrad-data", "nexrad-decode", "lru", "earcutr", "libc",

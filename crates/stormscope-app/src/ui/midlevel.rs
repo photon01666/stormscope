@@ -3,10 +3,10 @@
 use crate::app::StormApp;
 
 pub fn midlevel_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) {
-    if !app.state.midlevel_open {
+    let active = app.state.midlevel_open || app.state.show_midlevel;
+    if !active {
         return;
     }
-    ctx.request_repaint_after(std::time::Duration::from_millis(100));
 
     if app.state.midlevel.is_none()
         && !app.state.midlevel_pending
@@ -17,6 +17,23 @@ pub fn midlevel_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect
         let _ = app.tx.send(crate::app::DataCmd::LoadMidLevel);
     }
 
+    if let Some(run) = app.state.midlevel.as_ref()
+        && !run.frames.is_empty()
+        && app.state.midlevel_playing
+    {
+        let now = ctx.input(|i| i.time);
+        if now - app.state.midlevel_last_step >= 0.8 {
+            app.state.midlevel_frame = (app.state.midlevel_frame + 1) % run.frames.len();
+            app.state.midlevel_last_step = now;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+
+    if !app.state.midlevel_open {
+        return;
+    }
+    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+
     let fill = cfg!(target_os = "android");
     let scale = super::big_text_scale(app);
     let screen = ctx.content_rect().size();
@@ -25,7 +42,7 @@ pub fn midlevel_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect
     let mut refresh = false;
     #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
     let mut window = egui::Window::new("Mid-level wind (500 mb)")
-        .id(egui::Id::new("stormscope.midlevel"))
+        .id(app.window_id("stormscope.midlevel"))
         .default_pos(pos)
         .max_width((screen.x - 16.0).max(200.0))
         .auto_sized()
@@ -90,15 +107,6 @@ pub fn midlevel_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect
             if run.frames.is_empty() {
                 ui.label("No forecast frames loaded.");
             } else {
-                if app.state.midlevel_playing {
-                    let now = ui.input(|i| i.time);
-                    if now - app.state.midlevel_last_step >= 0.8 {
-                        app.state.midlevel_frame =
-                            (app.state.midlevel_frame + 1) % run.frames.len();
-                        app.state.midlevel_last_step = now;
-                    }
-                    ui.ctx().request_repaint();
-                }
                 let n = run.frames.len();
                 let idx = app.state.midlevel_frame.min(n - 1);
                 let frame = &run.frames[idx];
@@ -163,10 +171,11 @@ pub fn midlevel_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect
 
 fn speed_legend(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width().min(360.0), 16.0),
+        egui::vec2(ui.available_width().min(360.0), 28.0),
         egui::Sense::hover(),
     );
     let p = ui.painter_at(rect);
+    let bar_bottom = rect.top() + 14.0;
     let n = 120;
     for i in 0..n {
         let t = i as f32 / (n - 1) as f32;
@@ -175,24 +184,23 @@ fn speed_legend(ui: &mut egui::Ui) {
         let x0 = rect.left() + t * rect.width();
         let x1 = rect.left() + (t + 1.0 / (n - 1) as f32) * rect.width();
         p.rect_filled(
-            egui::Rect::from_min_max(egui::pos2(x0, rect.top()), egui::pos2(x1, rect.bottom())),
+            egui::Rect::from_min_max(egui::pos2(x0, rect.top()), egui::pos2(x1, bar_bottom)),
             0.0,
             egui::Color32::from_rgba_unmultiplied(color[0], color[1], color[2], color[3]),
         );
     }
     p.text(
-        egui::pos2(rect.left(), rect.bottom() + 1.0),
+        egui::pos2(rect.left(), bar_bottom + 2.0),
         egui::Align2::LEFT_TOP,
         "10 kt",
         egui::FontId::monospace(9.0),
         egui::Color32::from_gray(150),
     );
     p.text(
-        egui::pos2(rect.right(), rect.bottom() + 1.0),
+        egui::pos2(rect.right(), bar_bottom + 2.0),
         egui::Align2::RIGHT_TOP,
         "100 kt",
         egui::FontId::monospace(9.0),
         egui::Color32::from_gray(150),
     );
-    ui.add_space(12.0);
 }

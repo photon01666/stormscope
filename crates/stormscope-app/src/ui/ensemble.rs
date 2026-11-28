@@ -12,16 +12,21 @@ pub fn ensemble_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect
         return;
     };
     let field = app.state.ensemble_field;
-    if app.state.ensemble_requested != Some((site.latitude, site.longitude, field))
-        && app.state.ensemble_error.is_none()
-    {
-        app.state.ensemble_requested = Some((site.latitude, site.longitude, field));
-        app.state.ensemble_pending = true;
-        let _ = app.tx.send(crate::app::DataCmd::LoadEnsemble {
-            field,
-            lat: site.latitude,
-            lon: site.longitude,
-        });
+    let want = Some((site.latitude, site.longitude, field));
+    if app.state.ensemble_requested != want {
+        if app.state.ensemble_requested.is_some() {
+            app.state.ensemble = None;
+            app.state.ensemble_error = None;
+        }
+        if app.state.ensemble_error.is_none() {
+            app.state.ensemble_requested = want;
+            app.state.ensemble_pending = true;
+            let _ = app.tx.send(crate::app::DataCmd::LoadEnsemble {
+                field,
+                lat: site.latitude,
+                lon: site.longitude,
+            });
+        }
     }
 
     let fill = cfg!(target_os = "android");
@@ -32,7 +37,7 @@ pub fn ensemble_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect
     let mut open = app.state.ensemble_open;
     let mut refresh = false;
     let mut window = egui::Window::new("Ensemble plume")
-        .id(egui::Id::new("stormscope.ensemble"))
+        .id(app.window_id("stormscope.ensemble"))
         .default_pos(super::centered_popup_pos(ctx, size))
         .max_width((screen.x - 16.0).max(200.0))
         .min_size(egui::vec2(520.0 * scale, 280.0 * scale));
@@ -146,7 +151,8 @@ pub fn ensemble_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect
     }
     if refresh {
         app.state.ensemble = None;
-        app.state.ensemble_requested = None;
+        app.state.ensemble_requested =
+            Some((site.latitude, site.longitude, app.state.ensemble_field));
         app.state.ensemble_error = None;
         app.state.ensemble_pending = true;
         let _ = app.tx.send(crate::app::DataCmd::LoadEnsemble {

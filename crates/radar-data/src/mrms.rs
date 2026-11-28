@@ -162,7 +162,13 @@ impl Mosaic {
     /// Nearest-cell value at a latitude/longitude, if the point is inside the
     /// decoded grid.
     pub fn value_at(&self, lat: f64, lon: f64) -> Option<f32> {
-        if self.width == 0 || self.height == 0 {
+        if self.width == 0
+            || self.height == 0
+            || !lat.is_finite()
+            || !lon.is_finite()
+            || self.east <= self.west
+            || self.north <= self.south
+        {
             return None;
         }
         if !(self.south..=self.north).contains(&lat) || !(self.west..=self.east).contains(&lon) {
@@ -352,23 +358,29 @@ pub fn decode_grib2(
     let mut pos = 16usize;
     while pos + 5 <= raw.len() {
         let len = u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
-        if len < 5 || pos + len > raw.len() {
+        let Some(end) = pos.checked_add(len) else {
+            bail!("bad GRIB2 section length at {pos}");
+        };
+        if len < 5 || end > raw.len() {
             bail!("bad GRIB2 section length at {pos}");
         }
         let num = raw[pos + 4] as usize;
         if num < sec.len() {
-            sec[num].get_or_insert(&raw[pos + 5..pos + len]);
+            sec[num].get_or_insert(&raw[pos + 5..end]);
         }
-        pos += len;
+        pos = end;
     }
     let (Some(grid), Some(drs), Some(data)) = (sec[3], sec[5], sec[7]) else {
         bail!("MRMS GRIB2 is missing a grid/packing/data section");
     };
 
     // --- grid -----------------------------------------------------------
+    if grid.len() < 47 {
+        bail!("MRMS GRIB2 grid section too short ({} bytes)", grid.len());
+    }
     let npts = u32::from_be_bytes([grid[1], grid[2], grid[3], grid[4]]) as u64;
     let mut found = None;
-    for k in 6..grid.len().saturating_sub(8) {
+    for k in 6..=grid.len() - 41 {
         let ni = u32::from_be_bytes([grid[k], grid[k + 1], grid[k + 2], grid[k + 3]]) as u64;
         let nj = u32::from_be_bytes([grid[k + 4], grid[k + 5], grid[k + 6], grid[k + 7]]) as u64;
         if ni >= 2 && nj >= 2 && ni * nj == npts {
@@ -379,18 +391,26 @@ pub fn decode_grib2(
     let Some((k, ni, nj)) = found else {
         bail!("MRMS grid definition not recognised ({npts} points)");
     };
-    // Offsets relative to Ni, measured on MRMS' template-3.0 files and
-    // checked below.
-    let i32_at = |o: usize| i32::from_be_bytes([grid[o], grid[o + 1], grid[o + 2], grid[o + 3]]);
+    // WMO GRIB2 Regulation 92.1.5: signed integers use sign-magnitude encoding
+    // (MSB = sign bit, remaining bits = magnitude).
+    let grib_i32_at = |o: usize| -> i32 {
+        let raw = u32::from_be_bytes([grid[o], grid[o + 1], grid[o + 2], grid[o + 3]]);
+        let mag = (raw & 0x7FFF_FFFF) as i32;
+        if raw & 0x8000_0000 != 0 { -mag } else { mag }
+    };
     let u32_at = |o: usize| u32::from_be_bytes([grid[o], grid[o + 1], grid[o + 2], grid[o + 3]]);
-    let (north, south) = (i32_at(k + 16) as f64 / 1e6, i32_at(k + 25) as f64 / 1e6);
+    let (north, south) = (
+        grib_i32_at(k + 16) as f64 / 1e6,
+        grib_i32_at(k + 25) as f64 / 1e6,
+    );
     // MRMS stores longitudes 0..360 (230.005 = 130°W); normalise before the
     // crop maths so a −104° box can intersect the grid.
-    let west = normalise_lon(i32_at(k + 20) as f64 / 1e6);
-    let east = normalise_lon(i32_at(k + 29) as f64 / 1e6);
+    let west = normalise_lon(grib_i32_at(k + 20) as f64 / 1e6);
+    let east = normalise_lon(grib_i32_at(k + 29) as f64 / 1e6);
     let (di, dj) = (u32_at(k + 33) as f64 / 1e6, u32_at(k + 37) as f64 / 1e6);
     if !(-90.0..=90.0).contains(&north)
         || !(-90.0..=90.0).contains(&south)
+        || north <= south
         || di <= 0.0
         || dj <= 0.0
         || east <= west
@@ -399,14 +419,22 @@ pub fn decode_grib2(
     }
 
     // --- packing (template 5.41 = PNG) -----------------------------------
+    if drs.len() < 14 {
+        bail!("MRMS GRIB2 packing section too short ({} bytes)", drs.len());
+    }
     let nvals = u32::from_be_bytes([drs[0], drs[1], drs[2], drs[3]]) as usize;
     let template = u16::from_be_bytes([drs[4], drs[5]]);
     if template != 41 {
         bail!("unsupported MRMS data representation template 5.{template}");
     }
     let reference = f32::from_be_bytes([drs[6], drs[7], drs[8], drs[9]]);
-    let binary_scale = i16::from_be_bytes([drs[10], drs[11]]);
-    let decimal_scale = i16::from_be_bytes([drs[12], drs[13]]);
+    let grib_i16 = |b0: u8, b1: u8| -> i16 {
+        let raw = u16::from_be_bytes([b0, b1]);
+        let mag = (raw & 0x7FFF) as i16;
+        if raw & 0x8000 != 0 { -mag } else { mag }
+    };
+    let binary_scale = grib_i16(drs[10], drs[11]);
+    let decimal_scale = grib_i16(drs[12], drs[13]);
     if nvals != ni * nj {
         bail!("packing says {nvals} values, grid says {}", ni * nj);
     }
@@ -439,6 +467,19 @@ pub fn decode_grib2(
 
     // Output window: the crop in grid coordinates, or the whole grid.
     let [south_req, west_req, north_req, east_req] = crop.unwrap_or([south, west, north, east]);
+    if !south_req.is_finite()
+        || !west_req.is_finite()
+        || !north_req.is_finite()
+        || !east_req.is_finite()
+        || east_req <= west_req
+        || north_req <= south_req
+        || east_req < west
+        || west_req > east
+        || north_req < south
+        || south_req > north
+    {
+        bail!("MRMS crop box is invalid or outside the CONUS grid");
+    }
     // The `+ 1e-6` keeps an exact pixel-boundary crop (e.g. 39.03° on a
     // 0.01° grid) from falling a pixel short to floating-point noise.
     let col_of = |lon: f64| {
@@ -449,6 +490,9 @@ pub fn decode_grib2(
     };
     let (col0, col1) = (col_of(west_req), col_of(east_req));
     let (row0, row1) = (row_of(north_req), row_of(south_req));
+    if col1 < col0 || row1 < row0 {
+        bail!("MRMS crop window is empty");
+    }
     let (out_w, out_h) = ((col1 - col0) / step + 1, (row1 - row0) / step + 1);
     let mut values = Vec::with_capacity(out_w * out_h);
     for y in (row0..=row1).step_by(step) {
@@ -494,12 +538,22 @@ mod tests {
         // Ni/Nj at 25/29.
         g[25..29].copy_from_slice(&(ni as u32).to_be_bytes());
         g[29..33].copy_from_slice(&(nj as u32).to_be_bytes());
+        let sm_i32 = |v: i32| -> [u8; 4] {
+            let mag = v.unsigned_abs() & 0x7FFF_FFFF;
+            let raw = if v < 0 { mag | 0x8000_0000 } else { mag };
+            raw.to_be_bytes()
+        };
+        let sm_i16 = |v: i16| -> [u8; 2] {
+            let mag = v.unsigned_abs() & 0x7FFF;
+            let raw = if v < 0 { mag | 0x8000 } else { mag };
+            raw.to_be_bytes()
+        };
         // La1, Lo1, flags, La2, Lo2, Di, Dj, scan mode.
-        g[41..45].copy_from_slice(&39_040_000i32.to_be_bytes());
-        g[45..49].copy_from_slice(&(-96_240_000i32).to_be_bytes());
+        g[41..45].copy_from_slice(&sm_i32(39_040_000));
+        g[45..49].copy_from_slice(&sm_i32(-96_240_000));
         g[49] = 0;
-        g[50..54].copy_from_slice(&(39_040_000 - nj as i32 * 10_000).to_be_bytes());
-        g[54..58].copy_from_slice(&(-96_240_000 + ni as i32 * 10_000).to_be_bytes());
+        g[50..54].copy_from_slice(&sm_i32(39_040_000 - nj as i32 * 10_000));
+        g[54..58].copy_from_slice(&sm_i32(-96_240_000 + ni as i32 * 10_000));
         g[58..62].copy_from_slice(&10_000u32.to_be_bytes());
         g[62..66].copy_from_slice(&10_000u32.to_be_bytes());
         g[66] = 0x40;
@@ -518,8 +572,8 @@ mod tests {
         p.extend_from_slice(&((ni * nj) as u32).to_be_bytes());
         p.extend_from_slice(&41u16.to_be_bytes());
         p.extend_from_slice(&r.to_be_bytes());
-        p.extend_from_slice(&e.to_be_bytes());
-        p.extend_from_slice(&d.to_be_bytes());
+        p.extend_from_slice(&sm_i16(e));
+        p.extend_from_slice(&sm_i16(d));
         p.push(16);
         p.push(0);
         section(5, &p);

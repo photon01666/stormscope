@@ -34,6 +34,47 @@ pub fn start_playback() {
     post_void("stormscopeLiveAudioStartPlayback");
 }
 
+/// Start the dedicated alert speaker lane (independent of an active Live session).
+pub fn start_alert_playback() {
+    post_void("stormscopeAlertAudioStart");
+}
+
+/// Stop and release the dedicated alert speaker lane.
+pub fn stop_alert_playback() {
+    post_void("stormscopeAlertAudioStop");
+}
+
+/// Status snapshot of the dedicated alert speaker lane: `idle`, `ready`, or `error:<message>`.
+pub fn alert_state() -> String {
+    call_string("stormscopeAlertAudioState").unwrap_or_else(|| "idle".into())
+}
+
+/// Queue 24 kHz mono PCM16 alert audio on the dedicated alert speaker lane.
+pub fn play_alert(pcm: &[u8]) {
+    let Some(app) = ANDROID_APP.get() else {
+        return;
+    };
+    let vm_ptr = app.vm_as_ptr() as usize;
+    let activity_ptr = app.activity_as_ptr() as usize;
+    let pcm = pcm.to_vec();
+    let vm = unsafe { jni::JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
+    let res = vm.attach_current_thread(|env| {
+        let activity =
+            unsafe { jni::objects::JObject::from_raw(env, activity_ptr as jni::sys::jobject) };
+        let array = env.byte_array_from_slice(&pcm)?;
+        env.call_method(
+            &activity,
+            jni::jni_str!("stormscopeAlertPlay"),
+            jni::jni_sig!("([B)V"),
+            &[jni::objects::JValue::Object(&array)],
+        )?;
+        Ok::<(), jni::errors::Error>(())
+    });
+    if let Err(e) = res {
+        log::warn!("alert playback JNI failed: {e}");
+    }
+}
+
 /// Stop and release the audio engine.
 pub fn stop() {
     post_void("stormscopeLiveAudioStop");

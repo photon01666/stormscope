@@ -52,8 +52,12 @@ def write_counties(src: Path, out: Path) -> None:
     counties: list[tuple[str, list[list[tuple[float, float]]]]] = []
     for feature in data["features"]:
         props = feature.get("properties") or {}
-        state = str(props.get("STATE") or "").zfill(2)
-        county = str(props.get("COUNTY") or "").zfill(3)
+        raw_state = str(props.get("STATE") or "").strip()
+        raw_county = str(props.get("COUNTY") or "").strip()
+        if not raw_state.isdigit() or not raw_county.isdigit():
+            continue
+        state = raw_state.zfill(2)
+        county = raw_county.zfill(3)
         abbr = STATE_FIPS.get(state)
         if not abbr or len(county) != 3:
             continue

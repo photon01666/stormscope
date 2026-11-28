@@ -38,19 +38,25 @@ pub fn attach_dealiased(volume: &mut Volume) {
 
 fn dealias_sweep(sweep: &Sweep) -> Option<Sweep> {
     let md = sweep.moment(Moment::Velocity)?;
-    if md.ray_count == 0 || md.gate_count == 0 {
+    if md.ray_count == 0
+        || md.gate_count == 0
+        || !md.calibration.scale.is_finite()
+        || md.calibration.scale == 0.0
+    {
         return None;
     }
     let fold = 2.0 * DEFAULT_NYQUIST_MS;
     let (rays, gates) = (md.ray_count, md.gate_count);
     let mut raw: Vec<Vec<Option<f64>>> = vec![vec![None; gates]; rays];
-    for ray in 0..rays {
-        for gate in 0..gates {
-            let dn = md.data[ray * gates + gate];
+    for (ray, raw_row) in raw.iter_mut().enumerate().take(rays) {
+        for (gate, cell) in raw_row.iter_mut().enumerate().take(gates) {
+            let Some(&dn) = md.data.get(ray * gates + gate) else {
+                continue;
+            };
             if dn == 0 {
                 continue;
             }
-            raw[ray][gate] = Some(
+            *cell = Some(
                 (f64::from(dn) - f64::from(md.calibration.offset))
                     / f64::from(md.calibration.scale),
             );
@@ -110,11 +116,18 @@ fn dealias_sweep(sweep: &Sweep) -> Option<Sweep> {
     }
 
     let mut data = vec![0i16; rays * gates];
-    let scale = f64::from(md.calibration.scale).max(1e-6);
-    let offset = f64::from(md.calibration.offset);
-    for ray in 0..rays {
-        for gate in 0..gates {
-            if let Some(v) = out[ray][gate] {
+    let scale_f32 = md.calibration.scale.max(1e-6);
+    let offset_f32 = md.calibration.offset.max(150.0 * scale_f32);
+    let out_cal = crate::MomentCalibration {
+        scale: scale_f32,
+        offset: offset_f32,
+        threshold: md.calibration.threshold,
+    };
+    let scale = f64::from(out_cal.scale);
+    let offset = f64::from(out_cal.offset);
+    for (ray, out_row) in out.iter().enumerate().take(rays) {
+        for (gate, val) in out_row.iter().enumerate().take(gates) {
+            if let Some(v) = val {
                 let dn = (v * scale + offset).round();
                 if dn.is_finite() {
                     data[ray * gates + gate] = dn.clamp(1.0, i16::MAX as f64) as i16;
@@ -130,7 +143,7 @@ fn dealias_sweep(sweep: &Sweep) -> Option<Sweep> {
         azimuths_deg: sweep.azimuths_deg.clone(),
         moments: vec![MomentData {
             kind: Moment::DealiasedVelocity,
-            calibration: md.calibration,
+            calibration: out_cal,
             range_start_m: md.range_start_m,
             gate_size_m: md.gate_size_m,
             gate_count: gates,

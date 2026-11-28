@@ -20,14 +20,35 @@ pub struct TerrainGrid {
 impl TerrainGrid {
     /// Bilinear terrain elevation at a coordinate, or `None` outside the grid.
     pub fn sample(&self, lat: f64, lon: f64) -> Option<f32> {
-        if self.width < 2 || self.height < 2 || self.elevations.len() < self.width * self.height {
+        if self.width < 2
+            || self.height < 2
+            || self.elevations.len() < self.width * self.height
+            || !lat.is_finite()
+            || !lon.is_finite()
+            || !self.north.is_finite()
+            || !self.south.is_finite()
+            || !self.west.is_finite()
+            || !self.east.is_finite()
+            || self.north <= self.south
+            || self.east <= self.west
+        {
             return None;
         }
-        if lat > self.north || lat < self.south || lon < self.west || lon > self.east {
+        if lat > self.north || lat < self.south {
             return None;
         }
-        let u =
-            ((lon - self.west) / (self.east - self.west)).clamp(0.0, 1.0) * (self.width - 1) as f64;
+        let span_lon = self.east - self.west;
+        let dlon = if lon >= self.west && lon <= self.east {
+            lon - self.west
+        } else {
+            let wrapped = (lon - self.west).rem_euclid(360.0);
+            if wrapped <= span_lon {
+                wrapped
+            } else {
+                return None;
+            }
+        };
+        let u = (dlon / span_lon).clamp(0.0, 1.0) * (self.width - 1) as f64;
         let v = ((self.north - lat) / (self.north - self.south)).clamp(0.0, 1.0)
             * (self.height - 1) as f64;
         let x0 = u.floor() as usize;

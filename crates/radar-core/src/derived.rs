@@ -246,6 +246,7 @@ fn echo_top_column(profile: &Profile<'_>, slant_km: f32) -> f32 {
     let mut prev: Option<(f32, f32)> = None;
     for k in 0..profile.cut_count() {
         let Some(v) = profile.value_at_slant(k, slant_km) else {
+            prev = None;
             continue;
         };
         let h = beam_height_km(slant_km, profile.cut_elevation_deg(k).unwrap_or(0.0));
@@ -391,6 +392,7 @@ fn snow_rate_sweep_with_context(
     } else {
         sweep.elevation_deg
     };
+    let z_md = sweep.moment(Moment::Reflectivity)?;
     let hca_md = hca.and_then(|sweep| sweep.moment(Moment::Hydrometeor));
     let melt_md = melt.and_then(|sweep| sweep.moment(Moment::MeltingLayer));
     let (gates, rays) = (shape.gate_count, shape.ray_count);
@@ -398,14 +400,15 @@ fn snow_rate_sweep_with_context(
     if gates == 0 || rays == 0 {
         return Some(synth(&shape, Moment::SnowRate, cal(100.0, 0.0), &values));
     }
-    let sampler = VolumeSampler::new(volume, Moment::Reflectivity);
     fill_rows(&mut values, gates, |ray, row| {
-        let profile = sampler.profile(shape.azimuth(ray));
+        let Some(r) = nearest_ray_index(&sweep.azimuths_deg, shape.azimuth(ray)) else {
+            return;
+        };
         for (g, out) in row.iter_mut().enumerate() {
-            let slant = (shape.range_start_m + g as f32 * shape.gate_size_m) / 1000.0;
-            let Some(z) = profile.value_at_slant(0, slant) else {
+            let Some(z) = z_md.value(r, g) else {
                 continue;
             };
+            let slant = (shape.range_start_m + g as f32 * shape.gate_size_m) / 1000.0;
             if !(5.0..=38.0).contains(&z) {
                 continue;
             }
@@ -464,31 +467,24 @@ fn melt_allows(
 /// band's centre sits a few hundred feet below it).
 pub fn melting_layer_sweep(volume: &Volume) -> Option<Sweep> {
     let shape = host_ref_cut(volume)?;
-    let mut cuts: Vec<(f32, &MomentData)> = volume
-        .sweeps
-        .iter()
-        .filter_map(|s| {
-            let md = s.moment(Moment::CorrelationCoefficient)?;
-            Some((s.elevation_measured_deg, md))
-        })
-        .collect();
-    cuts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    if cuts.len() < 3 {
+    let sampler = VolumeSampler::new(volume, Moment::CorrelationCoefficient);
+    if sampler.cut_count() < 3 {
         return None;
     }
     let (gates, rays) = (shape.gate_count, shape.ray_count);
     let mut values = vec![f32::NAN; rays * gates];
     fill_rows(&mut values, gates, |ray, row| {
+        let profile = sampler.profile(shape.azimuth(ray));
         for (g, out) in row.iter_mut().enumerate() {
             let slant = (shape.range_start_m + g as f32 * shape.gate_size_m) / 1000.0;
             let mut best: Option<(f32, f32)> = None; // (cc, height km)
-            for (elev, md) in &cuts {
-                let h = beam_height_km(slant, *elev);
+            for k in 0..profile.cut_count() {
+                let elev = profile.cut_elevation_deg(k).unwrap_or(0.0);
+                let h = beam_height_km(slant, elev);
                 if !(0.4..=7.0).contains(&h) {
                     continue;
                 }
-                if let Some(cc) =
-                    gate_index_at_slant(md, slant).and_then(|gate| md.value(ray, gate))
+                if let Some(cc) = profile.value_at_slant(k, slant)
                     && best.is_none_or(|(bc, _)| cc < bc)
                 {
                     best = Some((cc, h));
@@ -576,13 +572,36 @@ pub fn storm_relative_sweeps(volume: &Volume, motion_toward_deg: f32, speed_kt: 
     let s_ms = speed_kt * KT_TO_MS;
     let th = motion_toward_deg.to_radians();
     let (u, v) = (s_ms * th.sin(), s_ms * th.cos());
+    let preferred = if volume
+        .sweeps
+        .iter()
+        .any(|s| s.moment(Moment::DealiasedVelocity).is_some())
+    {
+        Moment::DealiasedVelocity
+    } else {
+        Moment::Velocity
+    };
     let mut out = Vec::new();
     for sweep in &volume.sweeps {
-        let Some(md) = sweep
-            .moment(Moment::DealiasedVelocity)
-            .or_else(|| sweep.moment(Moment::Velocity))
-        else {
+        let Some(md) = sweep.moment(preferred) else {
             continue;
+        };
+        if !md.calibration.scale.is_finite() || md.calibration.scale == 0.0 {
+            continue;
+        }
+        let elev_deg =
+            if sweep.elevation_measured_deg.is_finite() && sweep.elevation_measured_deg != 0.0 {
+                sweep.elevation_measured_deg
+            } else {
+                sweep.elevation_deg
+            };
+        let cos_e = elev_deg.to_radians().cos();
+        let out_scale = md.calibration.scale.max(1e-6);
+        let out_offset = md.calibration.offset.max(150.0 * out_scale);
+        let out_cal = MomentCalibration {
+            scale: out_scale,
+            offset: out_offset,
+            threshold: md.calibration.threshold,
         };
         let mut data = vec![0i16; md.ray_count * md.gate_count];
         for ray in 0..md.ray_count {
@@ -593,16 +612,18 @@ pub fn storm_relative_sweeps(volume: &Volume, motion_toward_deg: f32, speed_kt: 
                 .unwrap_or(ray as f32 * sweep.azimuth_width_deg)
                 .to_radians();
             // Storm motion projected onto this radial (positive = away).
-            let storm_radial = u * az.sin() + v * az.cos();
+            let storm_radial = (u * az.sin() + v * az.cos()) * cos_e;
             for gate in 0..md.gate_count {
-                let dn = md.data[ray * md.gate_count + gate];
+                let idx = ray * md.gate_count + gate;
+                let Some(&dn) = md.data.get(idx) else {
+                    continue;
+                };
                 if dn == 0 {
                     continue;
                 }
                 let vel = (f32::from(dn) - md.calibration.offset) / md.calibration.scale;
                 let srv = vel - storm_radial;
-                data[ray * md.gate_count + gate] = (srv * md.calibration.scale
-                    + md.calibration.offset)
+                data[idx] = (srv * out_cal.scale + out_cal.offset)
                     .round()
                     .clamp(1.0, 32_000.0) as i16;
             }
@@ -614,7 +635,7 @@ pub fn storm_relative_sweeps(volume: &Volume, motion_toward_deg: f32, speed_kt: 
             azimuths_deg: sweep.azimuths_deg.clone(),
             moments: vec![MomentData {
                 kind: Moment::StormRelativeVelocity,
-                calibration: md.calibration,
+                calibration: out_cal,
                 range_start_m: md.range_start_m,
                 gate_size_m: md.gate_size_m,
                 gate_count: md.gate_count,

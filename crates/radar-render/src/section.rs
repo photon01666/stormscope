@@ -78,9 +78,10 @@ pub fn build_cross_section(
     moment: Moment,
     params: &SectionParams,
 ) -> (Vec<MeshVertex>, Vec<u32>) {
-    let n_r =
-        ((params.max_range_km / params.range_step_km.max(0.05)).ceil() as usize + 1).clamp(2, 1024);
-    let n_h = ((params.top_km / params.height_step_km.max(0.02)).ceil() as usize + 1).clamp(2, 256);
+    let range_step = params.range_step_km.max(0.05);
+    let height_step = params.height_step_km.max(0.02);
+    let n_r = ((params.max_range_km / range_step).ceil() as usize + 1).clamp(2, 1024);
+    let n_h = ((params.top_km / height_step).ceil() as usize + 1).clamp(2, 256);
     let table = ColorTable::for_moment(moment);
     let sampler = VolumeSampler::new(volume, moment);
     let profile = sampler.profile(params.azimuth_deg);
@@ -91,9 +92,9 @@ pub fn build_cross_section(
 
     let mut vertices = Vec::with_capacity(n_r * n_h);
     for h in 0..n_h {
-        let z = h as f32 * params.height_step_km;
+        let z = h as f32 * height_step;
         for r in 0..n_r {
-            let ground = r as f32 * params.range_step_km;
+            let ground = r as f32 * range_step;
             let value = profile.sample(ground, z);
             vertices.push(MeshVertex {
                 pos_km: [ground * sin_a, ground * cos_a, z],
@@ -193,7 +194,10 @@ pub fn probe_ray(
                 for _ in 0..8 {
                     let mid = 0.5 * (lo + hi);
                     let pm = at(mid);
-                    if sampler.sample(pm[0], pm[1], pm[2]).is_some() {
+                    if sampler
+                        .sample(pm[0], pm[1], pm[2])
+                        .is_some_and(|vm| vm >= threshold)
+                    {
                         hi = mid;
                     } else {
                         lo = mid;

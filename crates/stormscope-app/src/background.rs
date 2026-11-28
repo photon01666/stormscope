@@ -47,14 +47,6 @@ const MCD_REFRESH: Duration = Duration::from_secs(300);
 /// minutes to one.
 const ALERTS_FAST_REFRESH: Duration = Duration::from_secs(60);
 
-/// An `Instant` that has *already* elapsed `d` ago. The monotonic clock can't
-/// go before boot, so fall back to `now()` (fires the tick immediately anyway).
-fn already_elapsed(d: Duration) -> std::time::Instant {
-    std::time::Instant::now()
-        .checked_sub(d)
-        .unwrap_or_else(std::time::Instant::now)
-}
-
 /// Human-readable byte size (B/KiB/MiB/GiB) for status text.
 fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
@@ -71,15 +63,32 @@ fn human_bytes(n: u64) -> String {
     }
 }
 
-/// Inclusive-exclusive UTC instant window of a Central calendar day.
-fn central_day_window(date: NaiveDate) -> (chrono::DateTime<Utc>, chrono::DateTime<Utc>) {
+/// Convert local midnight for `date` in the app's display timezone to UTC,
+/// without panicking even if a timezone springs forward across 00:00.
+fn local_midnight_utc(date: NaiveDate) -> chrono::DateTime<Utc> {
     use chrono::TimeZone;
-    let start = crate::timefmt::central()
-        .from_local_datetime(&date.and_hms_opt(0, 0, 0).unwrap())
-        .earliest()
-        .expect("central midnight")
-        .with_timezone(&Utc);
-    (start, start + chrono::Duration::days(1))
+    let tz = crate::timefmt::central();
+    for hour in 0..3 {
+        if let Some(naive) = date.and_hms_opt(hour, 0, 0) {
+            let mapped = tz.from_local_datetime(&naive);
+            if let Some(dt) = mapped.earliest().or_else(|| mapped.latest()) {
+                return dt.with_timezone(&Utc);
+            }
+        }
+    }
+    date.and_hms_opt(0, 0, 0).expect("midnight").and_utc()
+}
+
+/// Inclusive-exclusive UTC instant window of a local calendar day (23 h on
+/// spring-forward DST days, 25 h on fall-back DST days).
+fn central_day_window(date: NaiveDate) -> (chrono::DateTime<Utc>, chrono::DateTime<Utc>) {
+    let start = local_midnight_utc(date);
+    let end = date
+        .succ_opt()
+        .map(local_midnight_utc)
+        .filter(|e| *e > start)
+        .unwrap_or_else(|| start + chrono::Duration::days(1));
+    (start, end)
 }
 
 /// List a site's volumes for a *Central* calendar day, newest-first.
@@ -113,6 +122,7 @@ fn list_central_day(
 
 /// One listed archive day plus where the loaded window starts in it.
 struct ArchiveDay {
+    date: NaiveDate,
     vols: Vec<radar_data::ArchiveVolumeRef>,
     window_start: usize,
 }
@@ -152,12 +162,15 @@ pub fn run(
     let cache = DiskCache::with_default_max(DiskCache::default_root());
     #[cfg(target_os = "android")]
     let _ = cache.sweep_radar_age(chrono::Duration::hours(2));
-    // Warning-archive backfill (opt-in, newest-first, rate-limited). It
-    // lives beside the data cache, not inside it: day-files are immutable.
-    let mut crawl = radar_data::warnings_archive::ArchiveCrawler::new(
-        DiskCache::default_root().join("warnings"),
-    );
-    let _ = out.send(DataMsg::ArchiveCrawl(crawl.status()));
+    // Warning-archive backfill (opt-in, newest-first, rate-limited). Only the
+    // primary coordinator runs it so secondary panes do not race on disk.
+    let mut crawl = (!passive).then(|| {
+        let crawler = radar_data::warnings_archive::ArchiveCrawler::new(
+            DiskCache::default_root().join("warnings"),
+        );
+        let _ = out.send(DataMsg::ArchiveCrawl(crawler.status()));
+        crawler
+    });
     // Historical warnings share the day-file cache with the crawler.
     let warn_archive =
         std::sync::Arc::new(radar_data::warnings_archive::WarningArchiveSource::new(
@@ -209,23 +222,27 @@ pub fn run(
     };
     let mut pwpf_product = radar_core::pwpf::PwpfProduct::SnowAmount50;
     let mut pwpf_day = radar_core::pwpf::PwpfDay::Day1;
-    // Start both timers pre-expired so the first loop iteration fetches
-    // alerts + outlook immediately — startup never blocks on the network.
-    let mut last_outlook = already_elapsed(OUTLOOK_REFRESH);
-    let mut last_wpc = already_elapsed(WPC_REFRESH);
-    let mut last_pwpf = already_elapsed(PWPF_REFRESH);
-    let mut last_alerts = already_elapsed(ALERTS_REFRESH);
-    let mut last_alerts_fast = already_elapsed(ALERTS_FAST_REFRESH);
-    let mut last_reports = already_elapsed(REPORTS_REFRESH);
-    let mut last_mcds = already_elapsed(MCD_REFRESH);
+    // Start periodic timers as `None` so the first loop iteration fetches
+    // alerts + outlook immediately even on a freshly booted device (< 5 min
+    // uptime), while keeping startup itself non-blocking.
+    let mut last_outlook: Option<std::time::Instant> = None;
+    let mut last_wpc: Option<std::time::Instant> = None;
+    let mut last_pwpf: Option<std::time::Instant> = None;
+    let mut last_alerts: Option<std::time::Instant> = None;
+    let mut last_alerts_fast: Option<std::time::Instant> = None;
+    let mut last_reports: Option<std::time::Instant> = None;
+    let mut last_mcds: Option<std::time::Instant> = None;
     // Cache sizes for the Settings menu: recomputed every couple of seconds
     // (a full directory walk is far too expensive to run per 250 ms tick).
-    let mut last_cache_report = already_elapsed(CACHE_INFO_REFRESH);
+    let mut last_cache_report: Option<std::time::Instant> = None;
     const CACHE_INFO_REFRESH: Duration = Duration::from_secs(2);
 
     // Live poller for the currently selected site. Replaced on SetSite; the
     // old one exits when its receiver is dropped.
     let mut live: Option<(Receiver<radar_core::Volume>, radar_data::RealtimePoller)> = None;
+    let mut live_site: Option<String> = None;
+    let mut live_retry_at: Option<std::time::Instant> = None;
+    let cached_load_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut current_site = initial_site;
     // Listed archive day + loaded window, so ◀/▶ can page through the day
     // without re-listing S3.
@@ -240,14 +257,16 @@ pub fn run(
     let _ = out.send(DataMsg::Status("starting live feed…".into()));
     let mut last_passive_fetch = std::time::Instant::now();
     let mut passive_loaded = false;
+    let mut last_passive_scan: Option<chrono::DateTime<Utc>> = None;
     let (mut last_delivered, mut backfill) = if passive {
         // Secondary panes must not add another realtime S3 poller. Fetch one
         // latest scan now, then refresh on a slow one-shot cadence below.
-        passive_loaded = load_latest_once(&source, &current_site, &out, true);
+        passive_loaded =
+            load_latest_once(&source, &current_site, &out, true, &mut last_passive_scan);
         last_passive_fetch = std::time::Instant::now();
         (None, VecDeque::new())
     } else {
-        start_live(&source, &current_site, &mut live, &out);
+        start_live(&source, &current_site, &mut live, &mut live_site, &out);
         // Restore the recent scans already on disk (instant) and top up with
         // the newest, while the poller warms up in parallel. The watchdog
         // below compares against whatever this delivers first.
@@ -275,9 +294,9 @@ pub fn run(
     #[cfg(target_os = "android")]
     let mut background_points: Vec<(f64, f64)> = Vec::new();
     #[cfg(target_os = "android")]
-    let mut background_exact_checked_at = already_elapsed(Duration::from_secs(60));
+    let mut background_exact_checked_at: Option<std::time::Instant> = None;
     #[cfg(target_os = "android")]
-    let mut background_near_checked_at = already_elapsed(Duration::from_secs(300));
+    let mut background_near_checked_at: Option<std::time::Instant> = None;
     #[cfg(target_os = "android")]
     let mut background_active = false;
 
@@ -294,6 +313,8 @@ pub fn run(
             let _ = out.send(DataMsg::Status(format!(
                 "bootstrap: loading {site} {date}…"
             )));
+            live = None;
+            live_site = None;
             watchdog_enabled = false; // browsing a day, not live
             backfill.clear(); // the archive day replaces the queued refill
             archive = open_archive_day(
@@ -316,18 +337,31 @@ pub fn run(
         match cmds.recv_timeout(Duration::from_millis(250)) {
             Ok(cmd) => match cmd {
                 DataCmd::SetSite(site) => {
+                    cached_load_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    archive_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
                     let _ = out.send(DataMsg::Status(format!("switching to {site}…")));
                     // Drop the old station's frames FIRST — otherwise its
                     // sweeps render (georeferenced to the new site!) until
                     // the new station's data arrives.
                     let _ = out.send(DataMsg::ClearFrames);
+                    let _ = out.send(DataMsg::ArchiveInfo {
+                        total: 0,
+                        start: 0,
+                        len: 0,
+                    });
                     log::info!("data thread SetSite: {site} (passive={passive})");
                     current_site = site.clone();
+                    archive = None;
+                    last_delivered = None;
+                    last_passive_scan = None;
+                    live_retry_at = None;
                     if passive {
                         live = None;
+                        live_site = None;
                         backfill.clear();
                         watchdog_enabled = false;
-                        passive_loaded = load_latest_once(&source, &site, &out, false);
+                        passive_loaded =
+                            load_latest_once(&source, &site, &out, false, &mut last_passive_scan);
                         last_passive_fetch = std::time::Instant::now();
                         refresh_alerts(&alerts, &site, &out, !passive);
                     } else if backgrounded() {
@@ -335,12 +369,15 @@ pub fn run(
                         // foreground must not start downloading. The Storm Watch
                         // gate starts the feed only if an alert covers a point.
                         live = None;
+                        live_site = None;
+                        watchdog_enabled = true;
                         backfill.clear();
                         let _ = out.send(DataMsg::Status(
                             "site selected; background radar waits for a watch/warning".into(),
                         ));
                     } else {
-                        start_live(&source, &site, &mut live, &out);
+                        watchdog_enabled = true;
+                        start_live(&source, &site, &mut live, &mut live_site, &out);
                         // Refill from what is already on disk so the bottom
                         // timeline can play back this station's data instead of
                         // showing a single frame; `prime_site` also refreshes the
@@ -348,23 +385,22 @@ pub fn run(
                         backfill.clear();
                         let (now, queued) = prime_site(&source, &site, &out);
                         backfill = queued;
-                        if let Some(ts) = now {
-                            last_delivered = Some(ts);
-                        }
+                        last_delivered = now;
                         // Alerts are point-filtered, so they move with the site
                         // (previously evaluated around a hardcoded Oklahoma point).
                         refresh_alerts(&alerts, &site, &out, !passive);
                     }
                 }
                 DataCmd::LoadArchiveDate(site, date, minute) => {
+                    cached_load_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let _ = out.send(DataMsg::Status(match minute {
-                        Some(m) => format!(
-                            "loading {site} {date} around {:02}:{:02} CDT…",
-                            m / 60,
-                            m % 60
-                        ),
+                        Some(m) => {
+                            format!("loading {site} {date} around {:02}:{:02}…", m / 60, m % 60)
+                        }
                         None => format!("loading {site} archive {date}…"),
                     }));
+                    live = None;
+                    live_site = None;
                     watchdog_enabled = false; // browsing a day, not live
                     backfill.clear(); // the day replaces whatever was queued
                     archive_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -379,32 +415,39 @@ pub fn run(
                     );
                 }
                 DataCmd::LoadLastHour(site) => {
+                    cached_load_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     current_site = site.clone();
+                    live = None;
+                    live_site = None;
                     archive = None;
                     watchdog_enabled = false; // browsing a fixed window
                     backfill.clear();
+                    archive_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
                     let _ = out.send(DataMsg::ArchiveInfo {
                         total: 0,
                         start: 0,
                         len: 0,
                     });
-                    load_last_hour(&source, &site, &out);
+                    load_last_hour(&source, &site, &out, &archive_cancel);
                 }
                 DataCmd::LoadLastTwoHours(site, newest) => {
+                    cached_load_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     current_site = site.clone();
                     archive = None;
-                    watchdog_enabled = false;
                     backfill.clear();
+                    archive_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
                     let _ = out.send(DataMsg::ArchiveInfo {
                         total: 0,
                         start: 0,
                         len: 0,
                     });
-                    load_last_two_hours(&source, &site, newest, &out);
+                    load_last_two_hours(&source, &site, newest, &out, &archive_cancel);
                 }
                 DataCmd::SetArchiveCrawl(on) => {
-                    crawl.set_enabled(on);
-                    let _ = out.send(DataMsg::ArchiveCrawl(crawl.status()));
+                    if let Some(crawl) = crawl.as_mut() {
+                        crawl.set_enabled(on);
+                        let _ = out.send(DataMsg::ArchiveCrawl(crawl.status()));
+                    }
                 }
                 DataCmd::LoadArchiveText(id) => {
                     let src = std::sync::Arc::clone(&warn_archive);
@@ -452,8 +495,23 @@ pub fn run(
                 }
                 DataCmd::LoadCachedDay { site, date, target } => {
                     // Replay cached `.gz` volumes for one Central day directly
-                    // from disk. No S3 listing, no downloads, no failed-object
-                    // errors from scans that were never cached.
+                    // from disk. Stop live polling and supersede any earlier
+                    // cached-day load using a private generation counter so
+                    // overlapping loads never race on `archive_cancel`.
+                    current_site = site.clone();
+                    live = None;
+                    live_site = None;
+                    archive = None;
+                    backfill.clear();
+                    watchdog_enabled = false;
+                    let _ = out.send(DataMsg::ArchiveInfo {
+                        total: 0,
+                        start: 0,
+                        len: 0,
+                    });
+                    let my_gen =
+                        cached_load_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    let load_gen = std::sync::Arc::clone(&cached_load_gen);
                     let out = out.clone();
                     let cancel = std::sync::Arc::clone(&archive_cancel);
                     cancel.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -477,6 +535,11 @@ pub fn run(
                             .saturating_sub(len / 2)
                             .min(day.len().saturating_sub(len));
                         let window = &day[start..start + len];
+                        if load_gen.load(std::sync::atomic::Ordering::Relaxed) != my_gen
+                            || cancel.load(std::sync::atomic::Ordering::Relaxed)
+                        {
+                            return;
+                        }
                         let _ = out.send(DataMsg::ClearFrames);
                         let label = format!("{site} radar · {date}");
                         let _ = out.send(DataMsg::LoadProgress {
@@ -486,7 +549,9 @@ pub fn run(
                             cached: true,
                         });
                         for (i, volume) in window.iter().enumerate() {
-                            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                            if load_gen.load(std::sync::atomic::Ordering::Relaxed) != my_gen
+                                || cancel.load(std::sync::atomic::Ordering::Relaxed)
+                            {
                                 let _ = out.send(DataMsg::Status(
                                     "cached load cancelled — back to live".into(),
                                 ));
@@ -499,6 +564,11 @@ pub fn run(
                                         anyhow::anyhow!("{}: {e}", volume.path.display())
                                     })
                                 });
+                            if load_gen.load(std::sync::atomic::Ordering::Relaxed) != my_gen
+                                || cancel.load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                return;
+                            }
                             match decoded {
                                 Ok(mut decoded) => {
                                     radar_core::derived::attach_derived(&mut decoded);
@@ -516,11 +586,6 @@ pub fn run(
                                 cached: true,
                             });
                         }
-                        let _ = out.send(DataMsg::ArchiveInfo {
-                            total: day.len(),
-                            start,
-                            len: window.len(),
-                        });
                         let _ = out.send(DataMsg::Status(format!(
                             "cached {site} · {} scans for {date}",
                             day.len()
@@ -570,6 +635,7 @@ pub fn run(
                         .ok();
                 }
                 DataCmd::ArchiveWindowShift(delta) => {
+                    cached_load_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     backfill.clear();
                     archive_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
                     if let Some(day) = archive.as_mut() {
@@ -599,10 +665,14 @@ pub fn run(
                                 volume: std::sync::Arc::new(v),
                             });
                         }
-                        None => log::debug!("SRM {key:x}: no velocity data in this volume"),
+                        None => {
+                            log::debug!("SRM {key:x}: no velocity data in this volume");
+                            let _ = out.send(DataMsg::SrmUnavailable { key });
+                        }
                     }
                 }
                 DataCmd::EnterLive(site) => {
+                    cached_load_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     archive_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
                     // Back to live: drop the archive listing, clear the ring,
                     // and show the newest scan immediately. The live poller
@@ -612,37 +682,45 @@ pub fn run(
                     current_site = site;
                     archive = None;
                     watchdog_enabled = true;
+                    live_retry_at = None;
                     let _ = out.send(DataMsg::ClearFrames);
+                    let _ = out.send(DataMsg::ArchiveInfo {
+                        total: 0,
+                        start: 0,
+                        len: 0,
+                    });
                     let _ = out.send(DataMsg::Status("returning to live…".into()));
                     if backgrounded() {
                         live = None;
+                        live_site = None;
                         backfill.clear();
                     } else {
-                        if live.is_none() {
-                            start_live(&source, &current_site, &mut live, &out);
+                        if live.is_none() || live_site.as_deref() != Some(current_site.as_str()) {
+                            start_live(&source, &current_site, &mut live, &mut live_site, &out);
                         }
                         // Refill from the disk cache + the newest scan, so the
                         // timeline is playable again rather than one frame wide.
                         backfill.clear();
                         let (now, queued) = prime_site(&source, &current_site, &out);
                         backfill = queued;
-                        if let Some(ts) = now {
-                            last_delivered = Some(ts);
-                        }
+                        last_delivered = now;
                     }
                 }
                 DataCmd::RefreshLive(site) => {
+                    cached_load_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     // Returning from Android background: keep the frames
                     // already in memory and just restart/catch up the live
                     // feed. Do not clear or replay the cached window.
                     current_site = site;
                     archive = None;
                     watchdog_enabled = true;
+                    live_retry_at = None;
                     backfill.clear();
                     if backgrounded() {
                         live = None;
+                        live_site = None;
                     } else {
-                        start_live(&source, &current_site, &mut live, &out);
+                        start_live(&source, &current_site, &mut live, &mut live_site, &out);
                         if let Some(ts) =
                             archive_catchup(&source, &current_site, last_delivered, &out)
                         {
@@ -699,15 +777,26 @@ pub fn run(
                     refresh_alerts(&alerts, &current_site, &out, !passive);
                 }
                 DataCmd::LoadOutlookDiscussion(day) => {
-                    match outlooks.as_ref().map(|o| o.discussion(day)) {
-                        Some(Ok(text)) => {
-                            let _ = out.send(DataMsg::OutlookDiscussion(day, text));
-                        }
-                        Some(Err(e)) => {
-                            log::warn!("outlook discussion day {day} failed: {e:#}");
-                            let _ = out.send(DataMsg::Error(format!("outlook text: {e:#}")));
-                        }
-                        None => {}
+                    if let Some(src) = outlooks.clone() {
+                        let out = out.clone();
+                        std::thread::spawn(move || match src.discussion(day) {
+                            Ok(text) => {
+                                let _ = out.send(DataMsg::OutlookDiscussion(day, text));
+                            }
+                            Err(e) => {
+                                log::warn!("outlook discussion day {day} failed: {e:#}");
+                                let _ = out.send(DataMsg::OutlookDiscussion(
+                                    day,
+                                    format!("Could not load discussion: {e:#}"),
+                                ));
+                                let _ = out.send(DataMsg::Error(format!("outlook text: {e:#}")));
+                            }
+                        });
+                    } else {
+                        let _ = out.send(DataMsg::OutlookDiscussion(
+                            day,
+                            "Outlook source unavailable.".into(),
+                        ));
                     }
                 }
                 DataCmd::LoadOutlook(day, ty) => {
@@ -724,13 +813,13 @@ pub fn run(
                 DataCmd::LoadWpc { period, components } => {
                     wpc_period = period;
                     wpc_components = components;
-                    last_wpc = std::time::Instant::now();
+                    last_wpc = Some(std::time::Instant::now());
                     refresh_wpc(&wpc, wpc_period, &wpc_components, &out);
                 }
                 DataCmd::LoadPwpf { product, day } => {
                     pwpf_product = product;
                     pwpf_day = day;
-                    last_pwpf = std::time::Instant::now();
+                    last_pwpf = Some(std::time::Instant::now());
                     refresh_pwpf(&pwpf, pwpf_product, pwpf_day, &out);
                 }
                 DataCmd::LoadWinterCheck { points } => {
@@ -974,6 +1063,8 @@ pub fn run(
                         match (wide, near) {
                             (Ok(wide), Ok(near)) => {
                                 let _ = out.send(DataMsg::Goes {
+                                    layer,
+                                    west_satellite,
                                     images: vec![
                                         std::sync::Arc::new(wide),
                                         std::sync::Arc::new(near),
@@ -987,7 +1078,11 @@ pub fn run(
                         }
                     });
                 }
-                DataCmd::LoadFuturecast { bbox, extended } => {
+                DataCmd::LoadFuturecast {
+                    req_id,
+                    bbox,
+                    extended,
+                } => {
                     // HRRR frame fetch + GRIB decode is network + CPU work;
                     // never let it sit in front of radar commands. Frames are
                     // sent as they decode, so the UI can show f01 immediately
@@ -1000,6 +1095,7 @@ pub fn run(
                                 Ok(s) => s,
                                 Err(e) => {
                                     let _ = out.send(DataMsg::FuturecastDone {
+                                        req_id,
                                         received: 0,
                                         total: 0,
                                         error: Some(format!("{e:#}")),
@@ -1012,6 +1108,7 @@ pub fn run(
                                 Ok(p) => p,
                                 Err(e) => {
                                     let _ = out.send(DataMsg::FuturecastDone {
+                                        req_id,
                                         received: 0,
                                         total: 0,
                                         error: Some(format!("{e:#}")),
@@ -1022,6 +1119,7 @@ pub fn run(
                             };
                             let total = plan.frames.len();
                             let _ = out.send(DataMsg::FuturecastRun {
+                                req_id,
                                 init: plan.init,
                                 bbox,
                                 frames: plan.frames.clone(),
@@ -1084,9 +1182,10 @@ pub fn run(
                                                         std::sync::atomic::Ordering::Relaxed,
                                                     );
                                                     if out
-                                                        .send(DataMsg::FuturecastFrame(
-                                                            std::sync::Arc::new(frame),
-                                                        ))
+                                                        .send(DataMsg::FuturecastFrame {
+                                                            req_id,
+                                                            frame: std::sync::Arc::new(frame),
+                                                        })
                                                         .is_err()
                                                     {
                                                         break;
@@ -1111,6 +1210,7 @@ pub fn run(
                             let received = received.load(std::sync::atomic::Ordering::Relaxed);
                             let error = first_error.into_inner().unwrap_or_else(|e| e.into_inner());
                             let _ = out.send(DataMsg::FuturecastDone {
+                                req_id,
                                 received,
                                 total,
                                 error,
@@ -1297,22 +1397,31 @@ pub fn run(
                         }
                     });
                 }
-                DataCmd::LoadTerrain(lat, lon) => {
+                DataCmd::LoadTerrain { site, lat, lon } => {
                     let out = out.clone();
                     std::thread::spawn(move || {
                         let src = match radar_data::TerrainSource::new(USER_AGENT) {
                             Ok(s) => s,
                             Err(e) => {
-                                let _ = out.send(DataMsg::TerrainError(format!("terrain: {e:#}")));
+                                let _ = out.send(DataMsg::TerrainError {
+                                    site,
+                                    error: format!("terrain: {e:#}"),
+                                });
                                 return;
                             }
                         };
                         match src.for_site(lat, lon) {
                             Ok(grid) => {
-                                let _ = out.send(DataMsg::Terrain(std::sync::Arc::new(grid)));
+                                let _ = out.send(DataMsg::Terrain {
+                                    site,
+                                    grid: std::sync::Arc::new(grid),
+                                });
                             }
                             Err(e) => {
-                                let _ = out.send(DataMsg::TerrainError(format!("terrain: {e:#}")));
+                                let _ = out.send(DataMsg::TerrainError {
+                                    site,
+                                    error: format!("terrain: {e:#}"),
+                                });
                             }
                         }
                     });
@@ -1477,34 +1586,31 @@ pub fn run(
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
-        if passive && live.is_none() {
-            // Retry quickly until the first scan lands; after that a passive
-            // pane refreshes slowly (three minutes), which keeps it well away
-            // from S3 list throttling while still tracking new volumes.
-            let interval = if passive_loaded { 180 } else { 30 };
-            if last_passive_fetch.elapsed() >= Duration::from_secs(interval) {
-                last_passive_fetch = std::time::Instant::now();
-                passive_loaded = load_latest_once(&source, &current_site, &out, false);
-            }
-        }
-
         // Android: Storm Watch keeps the radar feed alive in the background
         // only while a watch or warning covers the GPS fix or a map marker.
-        // When the last one expires, stop the poller and stop downloading;
-        // the foreground app is unaffected.
+        // Secondary (passive) panes sleep unconditionally while backgrounded.
         #[cfg(target_os = "android")]
         if !crate::android_lifecycle::is_foreground() {
-            let (markers, saved_gps, watch_enabled, live_mode) = shared
+            if passive {
+                if live.is_some() {
+                    live = None;
+                    live_site = None;
+                }
+                continue;
+            }
+            let (markers, saved_gps, live_mode) = shared
                 .lock()
                 .map(|shared| {
                     (
                         shared.watch_markers.clone(),
                         shared.gps_fix,
-                        shared.storm_watch_enabled,
                         shared.live_mode,
                     )
                 })
                 .unwrap_or_default();
+            // Read Storm Watch's live toggle directly from Java so tapping Stop
+            // in the foreground notification stops background radar right away.
+            let watch_enabled = crate::android_storm_watch::enabled();
             // Read Java's latest fix while backgrounded so movement in or out
             // of a watch/warning is handled without a UI frame. Fall back to
             // the last point mirrored by the UI if JNI is unavailable.
@@ -1519,8 +1625,10 @@ pub fn run(
             points.truncate(12);
             let point_count = points.len();
             let points_changed = points != background_points;
-            let exact_due = background_exact_checked_at.elapsed() >= Duration::from_secs(60);
-            let near_due = background_near_checked_at.elapsed() >= Duration::from_secs(300);
+            let exact_due =
+                background_exact_checked_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+            let near_due =
+                background_near_checked_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(300));
             if !watch_enabled || !live_mode || points.is_empty() {
                 background_exact_covered = false;
                 background_near_covered = false;
@@ -1532,7 +1640,7 @@ pub fn run(
                     {
                         background_exact_covered = covered;
                     }
-                    background_exact_checked_at = std::time::Instant::now();
+                    background_exact_checked_at = Some(std::time::Instant::now());
                 }
                 // The nationwide listing is ~1.7 MB, so the 50-mile sweep
                 // runs every five minutes. Exact point checks still run every
@@ -1543,7 +1651,7 @@ pub fn run(
                     {
                         background_near_covered = covered;
                     }
-                    background_near_checked_at = std::time::Instant::now();
+                    background_near_checked_at = Some(std::time::Instant::now());
                 }
                 background_covered = background_exact_covered || background_near_covered;
                 background_points = points;
@@ -1556,8 +1664,8 @@ pub fn run(
                         point_count
                     );
                 }
-                if live.is_none() {
-                    start_live(&source, &current_site, &mut live, &out);
+                if live.is_none() || live_site.as_deref() != Some(current_site.as_str()) {
+                    start_live(&source, &current_site, &mut live, &mut live_site, &out);
                     // Surface the newest scan immediately; the poller then
                     // follows subsequent chunks as they arrive.
                     if let Some(ts) = archive_catchup(&source, &current_site, last_delivered, &out)
@@ -1565,7 +1673,7 @@ pub fn run(
                         last_delivered = Some(ts);
                     }
                 }
-                if let Some(ts) = drain_live(&mut live, &out) {
+                if let Some(ts) = drain_live(&mut live, &mut live_site, &out) {
                     last_delivered = Some(ts);
                 }
                 continue;
@@ -1575,6 +1683,7 @@ pub fn run(
                 log::info!("background radar paused: no watch/warning covers the GPS or markers");
                 if live.is_some() {
                     live = None;
+                    live_site = None;
                 }
                 let _ = out.send(DataMsg::Status(
                     "background radar paused (no watch or warning)".into(),
@@ -1583,10 +1692,24 @@ pub fn run(
             continue;
         }
 
+        if passive && live.is_none() {
+            // Retry quickly until the first scan lands; after that a passive
+            // pane refreshes slowly (three minutes), which keeps it well away
+            // from S3 list throttling while still tracking new volumes.
+            let interval = if passive_loaded { 180 } else { 30 };
+            if last_passive_fetch.elapsed() >= Duration::from_secs(interval) {
+                last_passive_fetch = std::time::Instant::now();
+                passive_loaded =
+                    load_latest_once(&source, &current_site, &out, false, &mut last_passive_scan);
+            }
+        }
+
         // Warning-archive backfill (opt-in, newest-first, rate-limited):
         // at most one small day-file per interval; days already cached are
         // skipped forever, and the daily budget bounds the total.
-        if let Some(res) = crawl.step() {
+        if let Some(crawl) = crawl.as_mut()
+            && let Some(res) = crawl.step()
+        {
             match res {
                 Ok(day) => log::debug!("warning archive: cached {day}"),
                 Err(e) => log::warn!("warning archive fetch: {e:#}"),
@@ -1645,8 +1768,18 @@ pub fn run(
 
         // Always drain whatever the live poller has produced this tick, so
         // volumes flow to the UI even when no command ever arrives.
-        if let Some(ts) = drain_live(&mut live, &out) {
+        if let Some(ts) = drain_live(&mut live, &mut live_site, &out) {
             last_delivered = Some(ts);
+        }
+        // If the foreground live poller exited after a transient outage,
+        // restart it with a 60-second backoff while still in live mode.
+        if watchdog_enabled
+            && !passive
+            && live.is_none()
+            && live_retry_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+        {
+            live_retry_at = Some(std::time::Instant::now());
+            start_live(&source, &current_site, &mut live, &mut live_site, &out);
         }
 
         // Archive catch-up watchdog: if the archive bucket already has a
@@ -1661,24 +1794,24 @@ pub fn run(
 
         // Timed refreshes (not user-driven): keep alerts + the SPC outlook
         // current without hammering anything.
-        if last_reports.elapsed() >= REPORTS_REFRESH {
-            last_reports = std::time::Instant::now();
+        if last_reports.is_none_or(|t| t.elapsed() >= REPORTS_REFRESH) {
+            last_reports = Some(std::time::Instant::now());
             refresh_reports(&reports, &out);
         }
-        if last_mcds.elapsed() >= MCD_REFRESH {
-            last_mcds = std::time::Instant::now();
+        if last_mcds.is_none_or(|t| t.elapsed() >= MCD_REFRESH) {
+            last_mcds = Some(std::time::Instant::now());
             refresh_mcds(&mcds, &out);
         }
-        if last_alerts_fast.elapsed() >= ALERTS_FAST_REFRESH {
-            last_alerts_fast = std::time::Instant::now();
+        if last_alerts_fast.is_none_or(|t| t.elapsed() >= ALERTS_FAST_REFRESH) {
+            last_alerts_fast = Some(std::time::Instant::now());
             refresh_alerts_at_station(&alerts, &mut zones, &current_site, &out);
         }
-        if last_alerts.elapsed() >= ALERTS_REFRESH {
-            last_alerts = std::time::Instant::now();
+        if last_alerts.is_none_or(|t| t.elapsed() >= ALERTS_REFRESH) {
+            last_alerts = Some(std::time::Instant::now());
             refresh_alerts(&alerts, &current_site, &out, !passive);
         }
-        if !passive && last_outlook.elapsed() >= OUTLOOK_REFRESH {
-            last_outlook = std::time::Instant::now();
+        if !passive && last_outlook.is_none_or(|t| t.elapsed() >= OUTLOOK_REFRESH) {
+            last_outlook = Some(std::time::Instant::now());
             if let Some(src) = outlooks.clone() {
                 let out = out.clone();
                 let day = outlook_day;
@@ -1686,19 +1819,19 @@ pub fn run(
                 std::thread::spawn(move || refresh_outlook(&src, day, ty, &out));
             }
         }
-        if !passive && last_wpc.elapsed() >= WPC_REFRESH {
-            last_wpc = std::time::Instant::now();
+        if !passive && last_wpc.is_none_or(|t| t.elapsed() >= WPC_REFRESH) {
+            last_wpc = Some(std::time::Instant::now());
             refresh_wpc(&wpc, wpc_period, &wpc_components, &out);
         }
-        if !passive && last_pwpf.elapsed() >= PWPF_REFRESH {
-            last_pwpf = std::time::Instant::now();
+        if !passive && last_pwpf.is_none_or(|t| t.elapsed() >= PWPF_REFRESH) {
+            last_pwpf = Some(std::time::Instant::now());
             refresh_pwpf(&pwpf, pwpf_product, pwpf_day, &out);
         }
         // Keep the Settings cache readout live. Only send on an actual
         // change — a directory walk every 2s that says the same thing would
         // just churn the message channel.
-        if last_cache_report.elapsed() >= CACHE_INFO_REFRESH {
-            last_cache_report = std::time::Instant::now();
+        if last_cache_report.is_none_or(|t| t.elapsed() >= CACHE_INFO_REFRESH) {
+            last_cache_report = Some(std::time::Instant::now());
             let sizes = cache_sizes(&source);
             if sizes != cached_sizes {
                 cached_sizes = sizes;
@@ -1753,7 +1886,11 @@ fn open_archive_day(
     let window_start = target_minute
         .map(|m| window_start_for_minute(&vols, m, window_len))
         .unwrap_or(0);
-    let mut day = ArchiveDay { vols, window_start };
+    let mut day = ArchiveDay {
+        date,
+        vols,
+        window_start,
+    };
     open_archive_window(
         source,
         site,
@@ -1817,15 +1954,19 @@ fn open_archive_window(
     // out-of-order and get dropped.
     let _ = out.send(DataMsg::ClearFrames);
     stream_window(source, site, date, day, window_len, out, cancel);
-    let _ = out.send(DataMsg::ArchiveInfo {
-        total: day.vols.len(),
-        start: new_start,
-        len: window_len,
-    });
+    if !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = out.send(DataMsg::ArchiveInfo {
+            total: day.vols.len(),
+            start: new_start,
+            len: window_len,
+        });
+    }
 }
 
 /// Page the archive window earlier (delta<0) or later (delta>0) by one
 /// window, clear the ring, and stream the new window.
+/// `day.vols` is newest-first, so earlier moves to larger indices and later
+/// moves toward index 0.
 fn shift_archive_window(
     source: &S3Source,
     day: &mut ArchiveDay,
@@ -1840,13 +1981,13 @@ fn shift_archive_window(
     let window_len = ARCHIVE_MAX_VOLUMES.min(total);
     let max_start = total - window_len;
     let new_start =
-        (day.window_start as i32 + delta * window_len as i32).clamp(0, max_start as i32) as usize;
+        (day.window_start as i32 - delta * window_len as i32).clamp(0, max_start as i32) as usize;
     if new_start == day.window_start {
         let _ = out.send(DataMsg::Status("already at the end of that day".into()));
         return;
     }
     let site = day.vols[0].site.clone();
-    let date = day.vols[0].date;
+    let date = day.date;
     open_archive_window(source, &site, date, day, new_start, window_len, out, cancel);
 }
 
@@ -2089,21 +2230,40 @@ fn load_cached_volume(site: &str, out: &Sender<DataMsg>) -> Option<chrono::DateT
     Some(start)
 }
 
-fn load_latest_once(source: &S3Source, site: &str, out: &Sender<DataMsg>, clear: bool) -> bool {
+fn load_latest_once(
+    source: &S3Source,
+    site: &str,
+    out: &Sender<DataMsg>,
+    clear: bool,
+    last_scan: &mut Option<chrono::DateTime<Utc>>,
+) -> bool {
     if clear {
         let _ = out.send(DataMsg::ClearFrames);
+        *last_scan = None;
     }
-    // Disk first: a secondary pane must show something immediately, even when
-    // S3 listing is throttled. This also makes reopening the app instant.
-    let cached = load_cached_volume(site, out);
-    if let Some(start) = cached
-        && chrono::Utc::now() - start < chrono::Duration::minutes(10)
-    {
-        log::info!(
-            "passive {site}: cached scan {}",
-            crate::timefmt::fmt_central(&start)
-        );
-        return true;
+    // Check disk metadata before decoding: avoid re-decoding the exact same
+    // cached scan every 3 minutes when it is already fresh and displayed.
+    let newest_cached = radar_data::cache::list_cached_volumes(site).pop();
+    let mut cached_ts = None;
+    if let Some(entry) = newest_cached {
+        if *last_scan == Some(entry.start)
+            && chrono::Utc::now() - entry.start < chrono::Duration::minutes(10)
+        {
+            return true;
+        }
+        if *last_scan != Some(entry.start)
+            && let Some(start) = load_cached_volume(site, out)
+        {
+            *last_scan = Some(start);
+            cached_ts = Some(start);
+            if chrono::Utc::now() - start < chrono::Duration::minutes(10) {
+                log::info!(
+                    "passive {site}: cached scan {}",
+                    crate::timefmt::fmt_central(&start)
+                );
+                return true;
+            }
+        }
     }
 
     let today = chrono::Utc::now()
@@ -2113,7 +2273,7 @@ fn load_latest_once(source: &S3Source, site: &str, out: &Sender<DataMsg>, clear:
         Ok(vols) => vols,
         Err(error) => {
             log::warn!("passive {site} list failed: {error:#}");
-            return cached.is_some();
+            return cached_ts.is_some() || last_scan.is_some();
         }
     };
     if vols.is_empty()
@@ -2123,20 +2283,24 @@ fn load_latest_once(source: &S3Source, site: &str, out: &Sender<DataMsg>, clear:
     }
     let Some(newest) = vols.first() else {
         let _ = out.send(DataMsg::Status(format!("no recent scans for {site}")));
-        return cached.is_some();
+        return cached_ts.is_some() || last_scan.is_some();
     };
+    if *last_scan == Some(newest.volume_start) {
+        return true;
+    }
     match source.fetch_archive(newest) {
         Ok(volume) => {
             log::info!(
                 "passive {site}: scan {}",
                 crate::timefmt::fmt_central(&newest.volume_start)
             );
+            *last_scan = Some(newest.volume_start);
             let _ = out.send(DataMsg::Volume(volume));
             true
         }
         Err(error) => {
             log::warn!("passive {site} fetch failed: {error:#}");
-            cached.is_some()
+            cached_ts.is_some() || last_scan.is_some()
         }
     }
 }
@@ -2144,6 +2308,7 @@ fn load_latest_once(source: &S3Source, site: &str, out: &Sender<DataMsg>, clear:
 /// Load a recent window of scans into the ring, oldest→newest, for immediate
 /// looping. The caller chooses the window; scans are fetched explicitly by
 /// this action (the startup path never auto-downloads the whole window).
+#[allow(clippy::too_many_arguments)]
 fn load_recent_window(
     source: &S3Source,
     site: &str,
@@ -2152,29 +2317,24 @@ fn load_recent_window(
     clear: bool,
     range: Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>,
     out: &Sender<DataMsg>,
+    cancel: &std::sync::atomic::AtomicBool,
 ) {
     let today = chrono::Utc::now()
         .with_timezone(crate::timefmt::central())
         .date_naive();
+    let today_start = central_day_window(today).0;
     let mut vols = list_central_day(source, site, today).unwrap_or_default();
-    // Early morning Central: today has few scans, so top up from yesterday's
-    // newest so the requested window always fills.
-    if vols.len() < scans {
-        if let Some(yday) = today.pred_opt() {
-            let y = list_central_day(source, site, yday).unwrap_or_default();
-            for r in y {
-                if vols.len() >= scans {
-                    break;
-                }
-                vols.push(r);
-            }
-        }
+    let need_yesterday = vols.len() < scans || range.is_some_and(|(after, _)| after < today_start);
+    // Early morning Central: today has few scans (or the requested window
+    // reaches across midnight), so top up from yesterday's newest.
+    if need_yesterday && let Some(yday) = today.pred_opt() {
+        let y = list_central_day(source, site, yday).unwrap_or_default();
+        vols.extend(y);
     }
     if let Some((after, before)) = range {
         vols.retain(|r| r.volume_start >= after && r.volume_start <= before);
-    } else {
-        vols.truncate(scans);
     }
+    vols.truncate(scans);
     if vols.is_empty() {
         let _ = out.send(DataMsg::Status(format!("no recent scans for {site}")));
         return;
@@ -2190,6 +2350,10 @@ fn load_recent_window(
     // fill in behind it. The ring inserts by time, so playback order is still
     // chronological.
     for r in &vols {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = out.send(DataMsg::Status(format!("{label} load cancelled")));
+            return;
+        }
         match source.fetch_archive(r) {
             Ok(volume) => {
                 let _ = out.send(DataMsg::Volume(volume));
@@ -2205,8 +2369,13 @@ fn load_recent_window(
 }
 
 /// Load the newest ~1 hour of scans (~13 at NEXRAD's ~4.5-min cadence).
-fn load_last_hour(source: &S3Source, site: &str, out: &Sender<DataMsg>) {
-    load_recent_window(source, site, 13, "last hour", true, None, out);
+fn load_last_hour(
+    source: &S3Source,
+    site: &str,
+    out: &Sender<DataMsg>,
+    cancel: &std::sync::atomic::AtomicBool,
+) {
+    load_recent_window(source, site, 13, "last hour", true, None, out, cancel);
 }
 
 /// Load the newest ~2 hours of scans (~24 at NEXRAD's ~4.5-min cadence).
@@ -2217,8 +2386,9 @@ fn load_last_hour(source: &S3Source, site: &str, out: &Sender<DataMsg>) {
 fn load_last_two_hours(
     source: &S3Source,
     site: &str,
-    newest: Option<chrono::DateTime<chrono::Utc>>,
+    newest: Option<chrono::DateTime<Utc>>,
     out: &Sender<DataMsg>,
+    cancel: &std::sync::atomic::AtomicBool,
 ) {
     let before = newest.unwrap_or_else(chrono::Utc::now);
     let after = before - chrono::Duration::hours(2);
@@ -2230,6 +2400,7 @@ fn load_last_two_hours(
         false,
         Some((after, before)),
         out,
+        cancel,
     );
 }
 
@@ -2238,15 +2409,18 @@ fn start_live(
     source: &S3Source,
     site: &str,
     live: &mut Option<(Receiver<radar_core::Volume>, radar_data::RealtimePoller)>,
+    live_site: &mut Option<String>,
     out: &Sender<DataMsg>,
 ) {
     // Replacing the Option drops the previous RealtimePoller handle, which
     // cancels that poller thread — otherwise every site switch would leak a
     // poller that keeps hitting S3 (that leak is what got us rate-limited).
     *live = None;
+    *live_site = None;
     match source.start_realtime(site) {
         Ok(pair) => {
             *live = Some(pair);
+            *live_site = Some(site.to_string());
             let _ = out.send(DataMsg::Status(format!("live {site}: polling…")));
         }
         Err(e) => {
@@ -2259,6 +2433,7 @@ fn start_live(
 /// Returns the newest delivered scan time this tick (for freshness tracking).
 fn drain_live(
     live: &mut Option<(Receiver<radar_core::Volume>, radar_data::RealtimePoller)>,
+    live_site: &mut Option<String>,
     out: &Sender<DataMsg>,
 ) -> Option<chrono::DateTime<Utc>> {
     let Some((rx, _poller)) = live else {
@@ -2281,6 +2456,7 @@ fn drain_live(
             Err(TryRecvError::Disconnected) => {
                 let _ = out.send(DataMsg::Status("live feed ended".into()));
                 *live = None;
+                *live_site = None;
                 break;
             }
         }
@@ -2313,7 +2489,8 @@ fn exact_watch_warning_at(alerts: &AlertSource, points: &[(f64, f64)]) -> Option
 /// Uses one nationwide listing so multiple points do not multiply downloads.
 #[cfg(target_os = "android")]
 fn nearby_watch_warning(alerts: &AlertSource, points: &[(f64, f64)]) -> Option<bool> {
-    let all = alerts.active_all().ok()?;
+    let mut all = alerts.active_all().ok()?;
+    crate::geodata::enrich_zone_warnings(&mut all, false);
     Some(
         all.iter()
             .any(|w| is_watch_or_warning(w) && crate::voice::near_points(w, points)),
@@ -2354,6 +2531,7 @@ fn refresh_alerts_at_station(
             if let Some(zones) = zones.as_mut() {
                 zones.enrich(&mut w);
             }
+            crate::geodata::enrich_zone_warnings(&mut w, false);
             log::debug!("{} alerts apply to {}", w.len(), site.id);
             // Desktop speech must not depend on the UI frame loop (a hidden
             // Wayland workspace may not receive frame callbacks). Android's
@@ -2428,7 +2606,8 @@ fn refresh_alerts(
         .map(|s| (s.latitude, s.longitude))
         .unwrap_or((35.3331, -97.2778));
     match a.active_near(lat, lon, crate::state::STATION_ALERT_RADIUS_KM) {
-        Ok(w) => {
+        Ok(mut w) => {
+            crate::geodata::enrich_zone_warnings(&mut w, false);
             let n = w.len();
             #[cfg(not(target_os = "android"))]
             crate::voice::notify_near(&w);
@@ -2448,7 +2627,8 @@ fn refresh_alerts(
     // The alerts browser also wants the nationwide picture. Same request
     // cadence, one extra listing per 5 minutes.
     match a.active_all() {
-        Ok(w) => {
+        Ok(mut w) => {
+            crate::geodata::enrich_zone_warnings(&mut w, true);
             log::debug!("{} active alerts nationwide", w.len());
             #[cfg(not(target_os = "android"))]
             crate::voice::notify_near(&w);
@@ -2483,7 +2663,7 @@ fn spawn_forecast_worker(requests: Receiver<(f64, f64)>, out: Sender<DataMsg>) {
                 match source.as_ref() {
                     Ok(source) => refresh_forecast(source, target.0, target.1, &out),
                     Err(e) => {
-                        let _ = out.send(DataMsg::Error(format!("forecast: {e:#}")));
+                        let _ = out.send(DataMsg::ForecastError(format!("forecast: {e:#}")));
                     }
                 }
             }
@@ -2507,7 +2687,7 @@ fn refresh_forecast(
         }
         Err(e) => {
             log::warn!("forecast fetch failed: {e:#}");
-            let _ = out.send(DataMsg::Error(format!("forecast: {e:#}")));
+            let _ = out.send(DataMsg::ForecastError(format!("forecast: {e:#}")));
         }
     }
     // Current conditions are a bonus: not every point has a close station.
@@ -2539,7 +2719,14 @@ fn refresh_pwpf(
     day: radar_core::pwpf::PwpfDay,
     out: &Sender<DataMsg>,
 ) {
-    let Some(src) = src.clone() else { return };
+    let Some(src) = src.clone() else {
+        let _ = out.send(DataMsg::PwpfError {
+            product,
+            day,
+            error: "PWPF source unavailable".into(),
+        });
+        return;
+    };
     let out = out.clone();
     std::thread::spawn(move || match src.fetch(product, day) {
         Ok(layer) => {
@@ -2561,6 +2748,11 @@ fn refresh_pwpf(
                 product.label(),
                 day.label()
             );
+            let _ = out.send(DataMsg::PwpfError {
+                product,
+                day,
+                error: format!("{error:#}"),
+            });
         }
     });
 }
@@ -2573,11 +2765,19 @@ fn refresh_wpc(
     components: &[radar_core::wssi::WssiComponent],
     out: &Sender<DataMsg>,
 ) {
-    let Some(src) = src.clone() else { return };
+    let Some(src) = src.clone() else {
+        let _ = out.send(DataMsg::WpcError {
+            period,
+            error: "WSSI source unavailable".into(),
+        });
+        return;
+    };
     let out = out.clone();
     let components = components.to_vec();
     std::thread::spawn(move || {
         let mut layers = Vec::new();
+        let mut first_error: Option<String> = None;
+        let requested = components.len();
         for component in components {
             match src.fetch(component, period) {
                 Ok(layer) => {
@@ -2600,10 +2800,18 @@ fn refresh_wpc(
                         component.label(),
                         period.label()
                     );
+                    first_error.get_or_insert_with(|| format!("{error:#}"));
                 }
             }
         }
-        let _ = out.send(DataMsg::Wpc(layers));
+        if requested > 0 && layers.is_empty() {
+            let _ = out.send(DataMsg::WpcError {
+                period,
+                error: first_error.unwrap_or_else(|| "all WSSI fetches failed".into()),
+            });
+        } else {
+            let _ = out.send(DataMsg::Wpc { period, layers });
+        }
     });
 }
 

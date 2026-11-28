@@ -101,6 +101,8 @@ public class MainActivity extends GameActivity {
     private static volatile boolean sLivePendingStart;
     /** One-shot audio error for the Rust session thread. */
     private static volatile String sLiveError;
+    /** One-shot audio error for the dedicated alert playback lane. */
+    private static volatile String sAlertError;
 
     /**
      * Tells the Rust data thread whether the activity is visible. While this
@@ -409,9 +411,13 @@ public class MainActivity extends GameActivity {
         // makes the next launch hang on a black screen. End the process so the
         // next open starts a fresh native loop.
         boolean recreated = isChangingConfigurations();
+        closeVideo();
         sLivePendingStart = false;
         sLivePermissionPending = false;
         GeminiLiveAudio.stop();
+        if (!StormWatchService.isRunning()) {
+            GeminiLiveAudio.stopAlertPlayback();
+        }
         TextToSpeech tts = sTts;
         sTts = null;
         sTtsReady = false;
@@ -422,11 +428,13 @@ public class MainActivity extends GameActivity {
             } catch (Exception ignored) {
             }
         }
-        if (!recreated) {
+        if (!recreated && !StormWatchService.isRunning()) {
             // Do this before GameActivity.onDestroy: that call blocks in
             // terminateNativeCode waiting for the Rust ALooper thread, which
             // never exits on a task removal — the old code ANR'd here and the
-            // next launch hung on a black screen.
+            // next launch hung on a black screen. Skip killing the process when
+            // the foreground Storm Watch service is active in this process so
+            // swiping the app away does not terminate background alert polling.
             Log.i(TAG, "MainActivity destroyed; exiting process for a clean relaunch");
             android.os.Process.killProcess(android.os.Process.myPid());
             return;
@@ -551,6 +559,35 @@ public class MainActivity extends GameActivity {
         }
     }
 
+    /** Called from Rust (JNI, Java main thread): dedicated speaker lane for alerts. */
+    public void stormscopeAlertAudioStart() {
+        sAlertError = null;
+        GeminiLiveAudio.startAlertPlayback();
+        if (!GeminiLiveAudio.isAlertRunning()) {
+            sAlertError = GeminiLiveAudio.lastAlertError();
+        }
+    }
+
+    /** Called from Rust (JNI): `idle`, `ready` or `error:<msg>` for alert playback. */
+    public String stormscopeAlertAudioState() {
+        String error = sAlertError;
+        if (error != null) {
+            sAlertError = null;
+            return "error:" + error;
+        }
+        return GeminiLiveAudio.isAlertRunning() ? "ready" : "idle";
+    }
+
+    /** Called from Rust (JNI, Java main thread): release the alert playback lane. */
+    public void stormscopeAlertAudioStop() {
+        GeminiLiveAudio.stopAlertPlayback();
+    }
+
+    /** Called from Rust: queue 24 kHz PCM16 alert audio on the dedicated alert lane. */
+    public void stormscopeAlertPlay(byte[] pcm) {
+        GeminiLiveAudio.playAlert(pcm);
+    }
+
     /** Called from Rust (JNI): `idle`, `permission`, `ready` or `error:<msg>`. */
     public String stormscopeLiveAudioState() {
         if (sLivePermissionPending) {
@@ -601,10 +638,15 @@ public class MainActivity extends GameActivity {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == LOCATION_REQUEST) {
             startLocation(false);
-        } else if (requestCode == NOTIFICATION_REQUEST
-                && sPrefs != null
-                && sPrefs.getBoolean("storm_watch_enabled", false)) {
-            startStormWatch();
+        } else if (requestCode == NOTIFICATION_REQUEST && sPrefs != null) {
+            boolean granted = grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            if (granted && sPrefs.getBoolean("storm_watch_enabled", false)) {
+                startStormWatch();
+            } else if (!granted) {
+                sPrefs.edit().putBoolean("storm_watch_enabled", false).apply();
+                Log.w(TAG, "Notification permission denied; Storm Watch not started");
+            }
         } else if (requestCode == AUDIO_REQUEST) {
             sLivePermissionPending = false;
             boolean granted = grantResults.length > 0
@@ -799,6 +841,15 @@ public class MainActivity extends GameActivity {
      */
     public double[] stormscopeLocation() {
         return sLocation;
+    }
+
+    /**
+     * Called from Rust (JNI, UI thread): discard the cached fix synchronously
+     * before posting an async refresh, so polling cannot immediately re-read
+     * the stale fix.
+     */
+    public void stormscopeClearLocation() {
+        sLocation = null;
     }
 
     /** Called from Rust (JNI, Java main thread): ask for a fresh fix. */

@@ -423,7 +423,7 @@ impl LiveAi {
         if bucket.is_none() {
             let quiet_long_enough = self
                 .quiet_since
-                .is_none_or(|since| since.elapsed() >= SPEECH_RESET);
+                .is_some_and(|since| since.elapsed() >= SPEECH_RESET);
             if quiet_long_enough {
                 self.last_speech = None;
             }
@@ -564,14 +564,15 @@ pub fn assess(
     let surface_precip = overhead_now(surface_dbz, previous_overhead);
     let warning = alerts
         .iter()
-        .filter(|w| w.expires > now)
-        .find(|w| {
+        .filter(|w| w.expires > now && crate::voice::announceable(w))
+        .filter(|w| {
             w.polygon.as_ref().is_some_and(|rings| {
                 rings
                     .iter()
                     .any(|ring| ring_contains(ring, location.lon, location.lat))
             })
         })
+        .max_by_key(|w| crate::voice::rank(w))
         .map(|w| w.event.clone());
     let nearest = tracks
         .iter()

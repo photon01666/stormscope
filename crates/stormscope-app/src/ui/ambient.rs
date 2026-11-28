@@ -22,7 +22,7 @@ pub fn ambient_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect)
     let mut close_requested = false;
 
     let mut window = egui::Window::new("My weather station")
-        .id(egui::Id::new("stormscope.ambient"))
+        .id(app.window_id("stormscope.ambient"))
         .default_pos(super::centered_popup_pos(ctx, size));
     #[cfg(target_os = "android")]
     if fill {

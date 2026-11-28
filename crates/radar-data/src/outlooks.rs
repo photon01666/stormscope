@@ -222,7 +222,7 @@ fn ring_from_json(ring: &serde_json::Value) -> Option<Vec<(f64, f64)>> {
 /// `#RRGGBB` -> `[r, g, b]`.
 fn hex_rgb(s: &str) -> Option<[u8; 3]> {
     let s = s.trim().strip_prefix('#')?;
-    if s.len() != 6 {
+    if s.len() != 6 || !s.is_ascii() {
         return None;
     }
     Some([

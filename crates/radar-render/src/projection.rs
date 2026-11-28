@@ -173,7 +173,7 @@ pub fn gate_latlon(
     let mut lon = lambda2.to_degrees();
     // Normalize longitude into [-180, 180).
     lon = lon.rem_euclid(360.0);
-    if lon > 180.0 {
+    if lon >= 180.0 {
         lon -= 360.0;
     }
     lat = lat.clamp(-90.0, 90.0);
@@ -187,7 +187,7 @@ pub fn surface_distance_m(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
     let dp = (lat2 - lat1).to_radians();
     let dl = (lon2 - lon1).to_radians();
     let a = (dp / 2.0).sin().powi(2) + p1.cos() * p2.cos() * (dl / 2.0).sin().powi(2);
-    2.0 * EARTH_RADIUS_M * a.sqrt().asin()
+    2.0 * EARTH_RADIUS_M * a.clamp(0.0, 1.0).sqrt().asin()
 }
 
 /// Initial great-circle bearing from point 1 to point 2, degrees clockwise

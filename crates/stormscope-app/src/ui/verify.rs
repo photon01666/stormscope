@@ -14,14 +14,20 @@ pub fn verification_window(ctx: &egui::Context, app: &mut StormApp, area: egui::
     let target = (site.latitude, site.longitude);
     let hours = app.state.verification_hours;
     let requested = Some((target.0, target.1, hours));
-    if app.state.verification_requested != requested && app.state.verification_error.is_none() {
-        app.state.verification_requested = requested;
-        app.state.verification_pending = true;
-        let _ = app.tx.send(crate::app::DataCmd::LoadVerification {
-            lat: target.0,
-            lon: target.1,
-            hours,
-        });
+    if app.state.verification_requested != requested {
+        if app.state.verification_requested.is_some() {
+            app.state.verification = None;
+            app.state.verification_error = None;
+        }
+        if app.state.verification_error.is_none() {
+            app.state.verification_requested = requested;
+            app.state.verification_pending = true;
+            let _ = app.tx.send(crate::app::DataCmd::LoadVerification {
+                lat: target.0,
+                lon: target.1,
+                hours,
+            });
+        }
     }
 
     let fill = cfg!(target_os = "android");
@@ -32,7 +38,7 @@ pub fn verification_window(ctx: &egui::Context, app: &mut StormApp, area: egui::
     let mut open = app.state.verification_open;
     let mut refresh = false;
     let mut window = egui::Window::new("QPE vs rain gauges")
-        .id(egui::Id::new("stormscope.verification"))
+        .id(app.window_id("stormscope.verification"))
         .default_pos(super::centered_popup_pos(ctx, size))
         .max_width((screen.x - 16.0).max(200.0))
         .min_width((360.0 * scale).min((screen.x - 24.0).max(200.0)))
@@ -200,7 +206,7 @@ pub fn verification_window(ctx: &egui::Context, app: &mut StormApp, area: egui::
     }
     if refresh {
         app.state.verification = None;
-        app.state.verification_requested = None;
+        app.state.verification_requested = Some((target.0, target.1, hours));
         app.state.verification_error = None;
         app.state.verification_pending = true;
         let _ = app.tx.send(crate::app::DataCmd::LoadVerification {

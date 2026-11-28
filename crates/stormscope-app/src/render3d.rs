@@ -625,6 +625,7 @@ impl Volume3d {
         self.scene_built_at = std::time::Instant::now();
         // New geometry: the cached frame (if any) is stale.
         self.last_key = None;
+        self.last_full_key = None;
         true
     }
 
@@ -637,10 +638,14 @@ impl Volume3d {
         iso: Vec<f32>,
         sig: u64,
     ) {
-        if self.scene_sig == Some(sig)
-            || self.in_flight == Some(sig)
-            || self.wanted.as_ref().map(|j| j.sig) == Some(sig)
-        {
+        if self.scene_sig == Some(sig) {
+            // Reverted back to the already-displayed scene: drop any queued
+            // stale request and ignore any older in-flight build on completion.
+            self.wanted = None;
+            self.displayed_seq = self.job_seq;
+            return;
+        }
+        if self.in_flight == Some(sig) || self.wanted.as_ref().map(|j| j.sig) == Some(sig) {
             return;
         }
         self.job_seq += 1;
@@ -686,6 +691,7 @@ impl Volume3d {
                 self.scene_sig = Some(done.sig);
                 self.displayed_seq = done.seq;
                 self.last_key = None;
+                self.last_full_key = None;
                 uploaded = true;
             }
             if wanted_sig == Some(done.sig) {
@@ -793,6 +799,7 @@ impl Volume3d {
         // (and a cleared one disappear) on the very next frame.
         self.section_rev = self.section_rev.wrapping_add(1);
         self.last_key = None;
+        self.last_full_key = None;
         upload_into(
             device,
             queue,
@@ -917,9 +924,9 @@ impl Volume3d {
                 bytemuck::cast_slice(&self.ground_indices),
             );
         }
-        // Keep the bind-group cache bounded: past the cap, hold only what
-        // this frame draws (the rest re-registers in one bind group).
-        if self.tile_bgs.len() > TILE_BG_CAP {
+        // Keep the bind-group cache aligned with active tiles so evicted
+        // basemap textures are not pinned in VRAM after site switches or pans.
+        if self.tile_bgs.len() > tiles.len().saturating_add(32).min(TILE_BG_CAP) {
             let keep: std::collections::HashSet<egui::TextureId> =
                 tiles.iter().map(|(id, _, _)| *id).collect();
             self.tile_bgs.retain(|id, _| keep.contains(id));
@@ -951,13 +958,26 @@ impl Volume3d {
         self.elev_hi_deg
     }
 
+    fn clamp_target_size(device: &wgpu::Device, size: [u32; 2]) -> [u32; 2] {
+        let max_dim = device.limits().max_texture_dimension_2d.max(16);
+        let mut w = size[0].max(16);
+        let mut h = size[1].max(16);
+        if w > max_dim || h > max_dim {
+            let scale = (max_dim as f32 / w.max(h) as f32).min(1.0);
+            w = ((w as f32 * scale).floor() as u32).clamp(16, max_dim);
+            h = ((h as f32 * scale).floor() as u32).clamp(16, max_dim);
+        }
+        [w, h]
+    }
+
     fn ensure_targets(&mut self, device: &wgpu::Device, size: [u32; 2]) {
+        let size = Self::clamp_target_size(device, size);
         if self.size == size && self.color.is_some() {
             return;
         }
         let extent = wgpu::Extent3d {
-            width: size[0].max(16),
-            height: size[1].max(16),
+            width: size[0],
+            height: size[1],
             depth_or_array_layers: 1,
         };
         let color = device.create_texture(&wgpu::TextureDescriptor {
@@ -1007,6 +1027,7 @@ impl Volume3d {
         alt_max_km: f32,
         min_half_render_px: f32,
     ) {
+        let size = Self::clamp_target_size(device, size);
         self.ensure_targets(device, size);
         self.render_count += 1;
         let aspect = size[0] as f32 / size[1].max(1) as f32;
@@ -1021,12 +1042,13 @@ impl Volume3d {
         };
         // Grid/ground: NO_THRESHOLD_VALUE passes any threshold, the altitude
         // slab is opened wide, and the line width is the screen-space
-        // minimum expressed in this pass's pixels.
+        // minimum expressed in this pass's pixels. Keep params.x = 1.0 so the
+        // ground grid's 0.02 km anti-z-fighting lift is not vertically exaggerated.
         let grid_uniforms = Uniforms {
             view_proj,
             // params.w is the ground fade radius; only the ground fragment
             // shader reads it (the grid ignores it).
-            params: [vertical_exaggeration, 1.0, threshold, self.ground_fade_km],
+            params: [1.0, 1.0, threshold, self.ground_fade_km],
             params2: [0.0, 1.0e9, min_half_render_px, 0.0],
             params3: [eye[0], eye[1], eye[2], viewport_h],
         };
@@ -1158,11 +1180,14 @@ impl Volume3d {
             RenderDecision::Skip => {}
             RenderDecision::Full => {
                 if self.color.is_some() {
-                    // Settled: supersample — AA for edges and tiles alike.
-                    let size = [
+                    // Settled: supersample — AA for edges and tiles alike,
+                    // clamped to the device's max 2D texture limit.
+                    let requested = [
                         ((screen_px[0] as f32) * SUPERSAMPLE).round() as u32,
                         ((screen_px[1] as f32) * SUPERSAMPLE).round() as u32,
                     ];
+                    let size = Self::clamp_target_size(device, requested);
+                    let eff_scale = size[1] as f32 / screen_px[1].max(1) as f32;
                     self.render(
                         device,
                         queue,
@@ -1173,18 +1198,23 @@ impl Volume3d {
                         threshold,
                         alt_min_km,
                         alt_max_km,
-                        min_half_screen_px * SUPERSAMPLE,
+                        min_half_screen_px * eff_scale,
                     );
                     self.last_full_key = Some(key);
                 }
             }
             RenderDecision::Interactive => {
                 self.last_key = Some(key);
+                self.last_full_key = None;
                 self.last_change = std::time::Instant::now();
                 // Moving: exact display resolution. Never *below* it — sub-
                 // pixel lines (grid rings, spokes) flicker as coverage flips
                 // frame to frame, which is exactly when the user is looking.
-                let size = [(screen_px[0]).max(64), (screen_px[1]).max(64)];
+                let size = Self::clamp_target_size(
+                    device,
+                    [(screen_px[0]).max(64), (screen_px[1]).max(64)],
+                );
+                let eff_scale = size[1] as f32 / screen_px[1].max(1) as f32;
                 self.render(
                     device,
                     queue,
@@ -1195,7 +1225,7 @@ impl Volume3d {
                     threshold,
                     alt_min_km,
                     alt_max_km,
-                    min_half_screen_px,
+                    min_half_screen_px * eff_scale,
                 );
             }
         }
@@ -1285,14 +1315,17 @@ fn vs_main(in: VsIn) -> VsOut {
     // sub-pixel flicker at distance or steep pitch.
     if (in.value > 1.0e29) {
         let perp = normalize(in.nrm.xy);
-        let dist = length(cam.params3.xy - in.pos.xy);
+        let dist = length(cam.params3.xyz - p);
         // World km covered by one pixel at that distance (fov 40 deg).
         let px_world = 2.0 * 0.36397023 * dist / max(cam.params3.w, 1.0);
         let half = max(cam.params2.z * px_world, 0.10);
         p = vec3<f32>(p.xy + perp * half, p.z);
+        out.nrm = in.nrm;
+    } else {
+        // Inverse-transpose normal transform for non-uniform Z scaling (1, 1, ve).
+        out.nrm = vec3<f32>(in.nrm.xy * cam.params.x, in.nrm.z);
     }
     out.clip = cam.view_proj * vec4<f32>(p, 1.0);
-    out.nrm = in.nrm;
     out.col = in.col;
     out.value = in.value;
     out.alt = in.pos.z; // physical km; the slab is a display filter
@@ -1308,7 +1341,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
     let a = clamp(in.col.a * cam.params.y, 0.0, 1.0);
-    var shade = 0.62 + 0.38 * abs(dot(normalize(in.nrm), normalize(vec3<f32>(0.40, -0.55, 0.75))));
+    let nlen = length(in.nrm);
+    let n = select(vec3<f32>(0.0, 0.0, 1.0), in.nrm / nlen, nlen > 1.0e-6);
+    var shade = 0.62 + 0.38 * abs(dot(n, normalize(vec3<f32>(0.40, -0.55, 0.75))));
     if (in.value > 1.0e29) {
         // The grid's normals carry the ribbon perpendicular (not a surface
         // normal), so shade it flat.
@@ -1325,8 +1360,9 @@ struct GroundIn {
 struct GroundOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    // Distance from the site (km) — the scene origin is the radar.
-    @location(1) dist: f32,
+    // Scene-local horizontal position (km from radar), interpolated affinely
+    // so radial distance is exact across large coarse ground tiles.
+    @location(1) pos_xy: vec2<f32>,
 };
 
 @vertex
@@ -1334,7 +1370,7 @@ fn gvs_main(in: GroundIn) -> GroundOut {
     var out: GroundOut;
     out.clip = cam.view_proj * vec4<f32>(in.pos, 1.0);
     out.uv = in.uv;
-    out.dist = length(in.pos.xy);
+    out.pos_xy = in.pos.xy;
     return out;
 }
 
@@ -1364,7 +1400,8 @@ fn gfs_main(in: GroundOut) -> @location(0) vec4<f32> {
     // in km (0 = no fade).
     var rgb = c.rgb;
     if (cam.params.w > 1.0) {
-        let fade = 1.0 - smoothstep(cam.params.w * 0.72, cam.params.w, in.dist);
+        let dist = length(in.pos_xy);
+        let fade = 1.0 - smoothstep(cam.params.w * 0.72, cam.params.w, dist);
         rgb = c.rgb * fade;
     }
     return vec4<f32>(rgb, 1.0);

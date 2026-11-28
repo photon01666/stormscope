@@ -102,11 +102,15 @@ pub fn nearest_ray_index(azimuths: &[f32], az_deg: f32) -> Option<usize> {
 /// moment's range: the raw gate a point falls in (no interpolation), which is
 /// what a display probe should report — the pixel's own value.
 pub fn gate_index_at_slant(md: &MomentData, slant_km: f32) -> Option<usize> {
-    if md.gate_count == 0 {
+    if md.gate_count == 0
+        || !slant_km.is_finite()
+        || !md.gate_size_m.is_finite()
+        || md.gate_size_m <= 0.0
+    {
         return None;
     }
     let gf = (slant_km * 1000.0 - md.range_start_m) / md.gate_size_m;
-    if gf < -0.5 || gf > md.gate_count as f32 - 0.5 {
+    if !gf.is_finite() || gf < -0.5 || gf > md.gate_count as f32 - 0.5 {
         return None;
     }
     Some(gf.round().clamp(0.0, (md.gate_count - 1) as f32) as usize)
@@ -135,21 +139,28 @@ impl<'a> CutSampler<'a> {
     /// no-echo gap.
     fn value_at_slant(&self, ray: usize, slant_km: f32) -> Option<f32> {
         let m = self.data;
-        if m.gate_count == 0 {
+        if m.gate_count == 0
+            || !slant_km.is_finite()
+            || !m.gate_size_m.is_finite()
+            || m.gate_size_m <= 0.0
+        {
             return None;
         }
         let slant_m = slant_km * 1000.0;
         let gf = (slant_m - m.range_start_m) / m.gate_size_m;
-        if gf < -0.5 || gf > m.gate_count as f32 - 0.5 {
+        if !gf.is_finite() || gf < -0.5 || gf > m.gate_count as f32 - 0.5 {
             return None;
         }
         let g0 = gf
             .floor()
             .clamp(0.0, (m.gate_count.saturating_sub(2)) as f32) as usize;
         let t = (gf - g0 as f32).clamp(0.0, 1.0);
-        let v0 = m.value(ray, g0)?;
-        let v1 = m.value(ray, g0 + 1).unwrap_or(v0);
-        Some(v0 + (v1 - v0) * t)
+        match (m.value(ray, g0), m.value(ray, g0 + 1)) {
+            (Some(v0), Some(v1)) => Some(v0 + (v1 - v0) * t),
+            (Some(v0), None) => Some(v0),
+            (None, Some(v1)) if t >= 0.5 => Some(v1),
+            _ => None,
+        }
     }
 }
 
@@ -184,7 +195,26 @@ impl<'a> VolumeSampler<'a> {
                 .partial_cmp(&b.elevation_deg)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        Self { cuts }
+        // Split-cut VCPs carry both a long-range surveillance cut (460 km) and
+        // a shorter Doppler cut (230-300 km) at the same nominal elevation.
+        // Keep the longer-range cut per tilt so far-range vertical sampling and
+        // VIL integration do not hit the short Doppler cutoff.
+        let mut deduped: Vec<CutSampler<'a>> = Vec::with_capacity(cuts.len());
+        let cut_range = |c: &CutSampler<'a>| {
+            c.data.range_start_m + c.data.gate_count as f32 * c.data.gate_size_m
+        };
+        for cut in cuts {
+            if let Some(prev) = deduped.last_mut()
+                && (cut.elevation_deg - prev.elevation_deg).abs() < 0.15
+            {
+                if cut_range(&cut) > cut_range(prev) {
+                    *prev = cut;
+                }
+                continue;
+            }
+            deduped.push(cut);
+        }
+        Self { cuts: deduped }
     }
 
     /// Longest slant range covered by any cut (km).
@@ -224,7 +254,7 @@ impl<'a> VolumeSampler<'a> {
         // cross-section and isosurface callers rely on that to stop.
         let lo = self.cuts.first().map(|c| c.elevation_deg).unwrap_or(0.0);
         let hi = self.cuts.last().map(|c| c.elevation_deg).unwrap_or(0.0);
-        if elev < lo - 0.05 || elev > hi + 0.05 {
+        if !elev.is_finite() || elev < lo - 0.05 || elev > hi + 0.05 {
             return None;
         }
 
@@ -318,21 +348,28 @@ impl<'a> Profile<'a> {
     pub fn value_at_slant(&self, cut: usize, slant_km: f32) -> Option<f32> {
         let c = self.cuts.get(cut)?;
         let m = c.data;
-        if m.gate_count == 0 {
+        if m.gate_count == 0
+            || !slant_km.is_finite()
+            || !m.gate_size_m.is_finite()
+            || m.gate_size_m <= 0.0
+        {
             return None;
         }
         let slant_m = slant_km * 1000.0;
         let gf = (slant_m - m.range_start_m) / m.gate_size_m;
-        if gf < -0.5 || gf > m.gate_count as f32 - 0.5 {
+        if !gf.is_finite() || gf < -0.5 || gf > m.gate_count as f32 - 0.5 {
             return None;
         }
         let g0 = gf
             .floor()
             .clamp(0.0, (m.gate_count.saturating_sub(2)) as f32) as usize;
         let t = (gf - g0 as f32).clamp(0.0, 1.0);
-        let v0 = m.value(c.ray, g0)?;
-        let v1 = m.value(c.ray, g0 + 1).unwrap_or(v0);
-        Some(v0 + (v1 - v0) * t)
+        match (m.value(c.ray, g0), m.value(c.ray, g0 + 1)) {
+            (Some(v0), Some(v1)) => Some(v0 + (v1 - v0) * t),
+            (Some(v0), None) => Some(v0),
+            (None, Some(v1)) if t >= 0.5 => Some(v1),
+            _ => None,
+        }
     }
 
     /// The value at a point on this column's vertical plane: `ground_km` is
@@ -346,7 +383,7 @@ impl<'a> Profile<'a> {
         let elev = z_km.atan2(ground_km).to_degrees();
         let lo = self.cuts.first().map(|c| c.elevation_deg).unwrap_or(0.0);
         let hi = self.cuts.last().map(|c| c.elevation_deg).unwrap_or(0.0);
-        if elev < lo - 0.05 || elev > hi + 0.05 {
+        if !elev.is_finite() || elev < lo - 0.05 || elev > hi + 0.05 {
             return None;
         }
         let mut above = None;

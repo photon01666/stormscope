@@ -86,11 +86,25 @@ public class StormWatchService extends Service {
     /** Latest condition code, used to pick the animated notification glyph. */
     private volatile int lastWeatherCode = -1;
     private volatile boolean lastIsDay = true;
+    private static volatile boolean sRunning;
+
+    /** True while the Storm Watch foreground service is alive. */
+    public static boolean isRunning() {
+        return sRunning;
+    }
+
+    /** Safe string getter that treats JSON null as missing rather than `"null"`. */
+    private static String optStr(JSONObject obj, String key, String fallback) {
+        return (obj == null || obj.isNull(key)) ? fallback : obj.optString(key, fallback);
+    }
+
     /** Cached NWS surface observation text and station URL. */
     private volatile String nwsCondition;
     private volatile long nwsConditionAt;
     private volatile String nwsStationUrl;
     private volatile long nwsStationAt;
+    private volatile double nwsStationLat = Double.NaN;
+    private volatile double nwsStationLon = Double.NaN;
     /**
      * Measurements from the same NWS station the forecast's Current
      * conditions panel uses. Keeping temperature and wind on that source
@@ -122,6 +136,7 @@ public class StormWatchService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        sRunning = true;
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         main = new Handler(Looper.getMainLooper());
         createChannel();
@@ -152,6 +167,7 @@ public class StormWatchService extends Service {
 
     @Override
     public void onDestroy() {
+        sRunning = false;
         polling = false;
         if (poller != null) {
             poller.shutdownNow();
@@ -270,7 +286,7 @@ public class StormWatchService extends Service {
             if (props == null) {
                 continue;
             }
-            String event = props.optString("event", "").toLowerCase(Locale.US);
+            String event = optStr(props, "event", "").toLowerCase(Locale.US);
             for (String word : words) {
                 if (event.contains(word)) {
                     return true;
@@ -337,6 +353,9 @@ public class StormWatchService extends Service {
 
     /** Two frames for the notification glyph, keyed off the Open-Meteo code. */
     private static int[] weatherFrames(int code, boolean isDay) {
+        if (code < 0) {
+            return new int[]{R.drawable.wx_cloudy_0, R.drawable.wx_cloudy_1};
+        }
         if (code == 0) {
             return isDay
                     ? new int[]{R.drawable.wx_clear_0, R.drawable.wx_clear_1}
@@ -561,15 +580,15 @@ public class StormWatchService extends Service {
             if (props == null) {
                 continue;
             }
-            String event = props.optString("event", "");
+            String event = optStr(props, "event", "");
             if (!announceable(event)) {
                 continue;
             }
-            String id = props.optString("id", "");
+            String id = optStr(props, "id", "");
             if (id.isEmpty()) {
                 continue;
             }
-            String expires = props.optString("expires", "");
+            String expires = optStr(props, "expires", "");
             String signature = id + "|" + event + "|" + expires;
             current.add(signature);
             if (!voice.categoryEnabled(event)) {
@@ -582,9 +601,9 @@ public class StormWatchService extends Service {
                 fresh.add(new Alert(
                         id,
                         event,
-                        props.optString("areaDesc", ""),
-                        props.optString("expires", ""),
-                        props.optString("instruction", "")));
+                        optStr(props, "areaDesc", ""),
+                        expires,
+                        optStr(props, "instruction", "")));
             }
         }
 
@@ -660,6 +679,20 @@ public class StormWatchService extends Service {
     /** Nearest NWS surface observation text and measurements, cached for five minutes. */
     private String nwsObservation(double lat, double lon) {
         long now = System.currentTimeMillis();
+        boolean moved = Double.isNaN(nwsStationLat) || Double.isNaN(nwsStationLon);
+        if (!moved) {
+            double dLat = (lat - nwsStationLat) * 110.574;
+            double dLon = (lon - nwsStationLon) * 111.320 * Math.abs(Math.cos(Math.toRadians(lat)));
+            moved = Math.hypot(dLat, dLon) > 8.0;
+        }
+        if (moved) {
+            nwsStationUrl = null;
+            nwsCondition = null;
+            nwsConditionAt = 0L;
+            nwsTemperatureC = Double.NaN;
+            nwsWindKmh = Double.NaN;
+            nwsWindDirectionDeg = Double.NaN;
+        }
         if (nwsCondition != null && now - nwsConditionAt < 5 * 60_000L) {
             return nwsCondition;
         }
@@ -669,7 +702,7 @@ public class StormWatchService extends Service {
                         "https://api.weather.gov/points/%.4f,%.4f", lat, lon);
                 JSONObject points = new JSONObject(getJson(pointsUrl));
                 JSONObject props = points.optJSONObject("properties");
-                String stations = props == null ? "" : props.optString("observationStations", "");
+                String stations = optStr(props, "observationStations", "");
                 if (stations.isEmpty()) {
                     return nwsCondition;
                 }
@@ -678,7 +711,7 @@ public class StormWatchService extends Service {
                     return nwsCondition;
                 }
                 JSONObject first = features.optJSONObject(0);
-                String id = first == null ? "" : first.optString("id", "");
+                String id = optStr(first, "id", "");
                 if (id.isEmpty()) {
                     return nwsCondition;
                 }
@@ -691,6 +724,8 @@ public class StormWatchService extends Service {
                 }
                 nwsStationUrl = id;
                 nwsStationAt = now;
+                nwsStationLat = lat;
+                nwsStationLon = lon;
             }
             JSONObject observation = new JSONObject(getJson(nwsStationUrl + "/observations/latest"));
             JSONObject props = observation.optJSONObject("properties");
@@ -698,12 +733,12 @@ public class StormWatchService extends Service {
                 nwsTemperatureC = observationValue(props, "temperature");
                 nwsWindKmh = observationValue(props, "windSpeed");
                 nwsWindDirectionDeg = observationValue(props, "windDirection");
-                String icon = props.optString("icon", "");
+                String icon = optStr(props, "icon", "");
                 if (!icon.isEmpty()) {
                     nwsIsDay = !icon.contains("/night/");
                 }
                 nwsConditionAt = now;
-                String text = props.optString("textDescription", "").trim();
+                String text = optStr(props, "textDescription", "").trim();
                 if (!text.isEmpty()) {
                     nwsCondition = text;
                     return text;
@@ -777,7 +812,7 @@ public class StormWatchService extends Service {
         if (shared != null) {
             // Same observation, same timestamp, same units as the forecast
             // panel. No second network race against the NWS API.
-            observed = shared.optString("text", "").trim();
+            observed = optStr(shared, "text", "").trim();
             double tempC = shared.optDouble("temperature_c", Double.NaN);
             if (!Double.isNaN(tempC)) {
                 temp = tempC * 9.0 / 5.0 + 32.0;
@@ -847,15 +882,18 @@ public class StormWatchService extends Service {
         } else if (lowerWord.contains("snow") || lowerWord.contains("sleet")
                 || lowerWord.contains("ice")) {
             code = 71;
-        } else if (lowerWord.contains("rain") || lowerWord.contains("shower")) {
+        } else if (lowerWord.contains("rain") || lowerWord.contains("shower")
+                || lowerWord.contains("drizzle")) {
             code = 61;
-        } else if (lowerWord.contains("clear")) {
-            code = lowerWord.contains("mostly") ? 1 : 0;
+        } else if (lowerWord.contains("clear") || lowerWord.contains("fair")
+                || lowerWord.contains("sunny")) {
+            code = lowerWord.contains("partly") ? 2 : (lowerWord.contains("mostly") ? 1 : 0);
         } else if (lowerWord.contains("partly")) {
             code = 2;
         } else if (lowerWord.contains("cloud") || lowerWord.contains("overcast")) {
             code = 3;
-        } else if (lowerWord.contains("fog") || lowerWord.contains("mist")) {
+        } else if (lowerWord.contains("fog") || lowerWord.contains("mist")
+                || lowerWord.contains("haze") || lowerWord.contains("smoke")) {
             code = 45;
         }
         if (thunderNearby) {
@@ -930,10 +968,10 @@ public class StormWatchService extends Service {
                 return out;
             }
             JSONObject json = new JSONObject(new String(bytes, 0, read, StandardCharsets.UTF_8));
-            out.apiKey = json.optString("gemini_api_key", "").trim();
-            out.model = json.optString("gemini_model",
+            out.apiKey = optStr(json, "gemini_api_key", "").trim();
+            out.model = optStr(json, "gemini_model",
                     "gemini-3.8-live-extended-thinking").trim();
-            out.voice = json.optString("gemini_voice", "Aoede").trim();
+            out.voice = optStr(json, "gemini_voice", "Aoede").trim();
             if (out.model.isEmpty()) {
                 out.model = "gemini-3.8-live-extended-thinking";
             }
@@ -1080,7 +1118,7 @@ public class StormWatchService extends Service {
             // a missing polygon as "not here" silently dropped them.
             return true;
         }
-        String type = geometry.optString("type", "");
+        String type = optStr(geometry, "type", "");
         JSONArray coordinates = geometry.optJSONArray("coordinates");
         if (coordinates == null) {
             return false;

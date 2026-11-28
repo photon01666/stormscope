@@ -14,6 +14,32 @@ pub fn model_compare_window(ctx: &egui::Context, app: &mut StormApp, area: egui:
     };
     let target = (site.latitude, site.longitude);
 
+    // Clear stale errors when switching to a different site target.
+    if app
+        .state
+        .sounding_requested
+        .is_some_and(|prev| prev != target)
+    {
+        app.state.sounding_error = None;
+    }
+    if app
+        .state
+        .rap_sounding_requested
+        .is_some_and(|prev| prev != target)
+    {
+        app.state.rap_sounding_error = None;
+    }
+    if app.state.hrrr_requested.is_some_and(|prev| prev != target) {
+        app.state.hrrr_error = None;
+    }
+    if app
+        .state
+        .observed_sounding_requested
+        .is_some_and(|prev| prev != target)
+    {
+        app.state.observed_sounding_error = None;
+    }
+
     // Kick off whichever profiles are missing. The Sounding and HRRR windows
     // use the same state, so this shares their in-flight requests.
     if app.state.sounding.as_ref().is_none_or(|s| !near(s, target))
@@ -52,11 +78,6 @@ pub fn model_compare_window(ctx: &egui::Context, app: &mut StormApp, area: egui:
             .send(crate::app::DataCmd::LoadHrrr(target.0, target.1));
     }
     if app.state.model_compare_include_observed
-        && app
-            .state
-            .observed_sounding
-            .as_ref()
-            .is_none_or(|s| !near(s, target))
         && app.state.observed_sounding_requested != Some(target)
         && app.state.observed_sounding_error.is_none()
     {
@@ -67,29 +88,59 @@ pub fn model_compare_window(ctx: &egui::Context, app: &mut StormApp, area: egui:
         ));
     }
 
-    let hrrr_idx = app
-        .state
-        .hrrr
-        .as_ref()
+    let hrrr_series = app.state.hrrr.as_ref().filter(|s| {
+        (s.latitude - target.0).abs() < 0.001 && (s.longitude - target.1).abs() < 0.001
+    });
+    // Default the HRRR comparison hour to the current UTC hour once per loaded series.
+    if let Some(series) = hrrr_series
+        && !series.profiles.is_empty()
+    {
+        let init_id = app.window_id("stormscope.model_compare.hrrr_init");
+        let series_stamp = (
+            series.latitude.to_bits(),
+            series.longitude.to_bits(),
+            series.profiles[0].valid_time.timestamp(),
+        );
+        let seeded = ctx
+            .data(|d| d.get_temp::<(u64, u64, i64)>(init_id))
+            .is_some_and(|prev| prev == series_stamp);
+        if !seeded {
+            let now = chrono::Utc::now();
+            let nearest = series
+                .profiles
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, p)| (p.valid_time - now).num_seconds().abs())
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            app.state.model_compare_hrrr_hour = nearest;
+            ctx.data_mut(|d| d.insert_temp(init_id, series_stamp));
+        }
+    }
+    let hrrr_idx = hrrr_series
         .map(|s| {
             app.state
                 .model_compare_hrrr_hour
                 .min(s.profiles.len().saturating_sub(1))
         })
         .unwrap_or(0);
-    let model = app.state.sounding.clone();
-    let rap = app.state.rap_sounding.clone();
-    let hrrr = app
+    let model = app
         .state
-        .hrrr
+        .sounding
         .as_ref()
-        .and_then(|s| s.profiles.get(hrrr_idx))
+        .filter(|s| near(s, target))
         .cloned();
-    let observed = app
+    let rap = app
         .state
-        .model_compare_include_observed
-        .then(|| app.state.observed_sounding.clone())
-        .flatten();
+        .rap_sounding
+        .as_ref()
+        .filter(|s| near(s, target))
+        .cloned();
+    let hrrr = hrrr_series.and_then(|s| s.profiles.get(hrrr_idx)).cloned();
+    let observed = (app.state.model_compare_include_observed
+        && app.state.observed_sounding_requested == Some(target))
+    .then(|| app.state.observed_sounding.clone())
+    .flatten();
 
     let fill = cfg!(target_os = "android");
     let scale = super::big_text_scale(app);
@@ -107,7 +158,7 @@ pub fn model_compare_window(ctx: &egui::Context, app: &mut StormApp, area: egui:
     let mut open = app.state.model_compare_open;
     let mut refresh = false;
     let window = egui::Window::new("Model comparison")
-        .id(egui::Id::new("stormscope.model_compare.compact"))
+        .id(app.window_id("stormscope.model_compare.compact"))
         .default_pos(ctx.content_rect().center())
         .max_width((screen.x - 16.0).max(240.0))
         .resizable(false);
@@ -158,22 +209,25 @@ pub fn model_compare_window(ctx: &egui::Context, app: &mut StormApp, area: egui:
             if ui.small_button("Refresh all").clicked() {
                 refresh = true;
             }
-            if let Some(series) = &app.state.hrrr
-                && !series.profiles.is_empty()
+            if let Some(series) = app.state.hrrr.as_ref().filter(|s| {
+                (s.latitude - target.0).abs() < 0.001 && (s.longitude - target.1).abs() < 0.001
+            }) && !series.profiles.is_empty()
             {
                 let mut hour = app
                     .state
                     .model_compare_hrrr_hour
                     .min(series.profiles.len() - 1);
+                let selected_label = series
+                    .profiles
+                    .get(hour)
+                    .map(|p| format!("HRRR {}", p.valid_time.format("%b %-d %H:%MZ")))
+                    .unwrap_or_else(|| format!("HRRR f{hour:02}"));
                 egui::ComboBox::from_id_salt("compare-hrrr-hour")
-                    .selected_text(format!("HRRR f{hour:02}"))
+                    .selected_text(selected_label)
                     .show_ui(ui, |ui| {
-                        for i in 0..series.profiles.len().min(24) {
-                            let label = series
-                                .profiles
-                                .get(i)
-                                .map(|p| format!("f{i:02} · {}", p.valid_time.format("%H:%MZ")))
-                                .unwrap_or_else(|| format!("f{i:02}"));
+                        for (i, p) in series.profiles.iter().enumerate() {
+                            let label =
+                                format!("f{i:02} · {}", p.valid_time.format("%b %-d %H:%MZ"));
                             ui.selectable_value(&mut hour, i, label);
                         }
                     });

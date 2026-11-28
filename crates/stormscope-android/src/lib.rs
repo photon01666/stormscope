@@ -67,7 +67,7 @@ pub extern "system" fn Java_com_stormscope_app_StormWatchService_nativeSpeakGemi
             .and_then(|v| v.as_str())
             .filter(|v| !v.trim().is_empty())
             .unwrap_or("Aoede");
-        stormscope_app::gemini_live::speak_alert(
+        match stormscope_app::gemini_live::speak_alert_blocking(
             stormscope_app::gemini_live::LiveConfig {
                 api_key: api_key.to_string(),
                 model: model.to_string(),
@@ -75,8 +75,13 @@ pub extern "system" fn Java_com_stormscope_app_StormWatchService_nativeSpeakGemi
                 system: String::new(),
             },
             text,
-        );
-        Ok(true)
+        ) {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                log::warn!("Storm Watch Gemini speech failed, falling back to TTS: {error}");
+                Ok(false)
+            }
+        }
     });
     outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }

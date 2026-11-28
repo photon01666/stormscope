@@ -66,22 +66,36 @@ impl PwpfSource {
         let Some((href, bounds)) = ground_overlay(&kml) else {
             bail!("WPC PWPF has neither polygons nor a usable overlay");
         };
-        let png_url = if href.starts_with("http") {
-            href
-        } else if href.starts_with('/') {
-            format!("{WPC_ROOT}{href}")
+        let png = if !href.starts_with("http://") && !href.starts_with("https://") {
+            if let Some(local) = kmz_entry(&bytes, &href) {
+                local
+            } else {
+                let png_url = if href.starts_with('/') {
+                    format!("{WPC_ROOT}{href}")
+                } else {
+                    format!("{BASE}/{href}")
+                };
+                self.client
+                    .get(&png_url)
+                    .send()
+                    .with_context(|| format!("GET {png_url}"))?
+                    .error_for_status()
+                    .with_context(|| format!("GET {png_url}"))?
+                    .bytes()
+                    .context("reading WPC PWPF overlay")?
+                    .to_vec()
+            }
         } else {
-            format!("{BASE}/{href}")
+            self.client
+                .get(&href)
+                .send()
+                .with_context(|| format!("GET {href}"))?
+                .error_for_status()
+                .with_context(|| format!("GET {href}"))?
+                .bytes()
+                .context("reading WPC PWPF overlay")?
+                .to_vec()
         };
-        let png = self
-            .client
-            .get(&png_url)
-            .send()
-            .with_context(|| format!("GET {png_url}"))?
-            .error_for_status()
-            .with_context(|| format!("GET {png_url}"))?
-            .bytes()
-            .context("reading WPC PWPF overlay")?;
         let image = image::load_from_memory(&png)
             .context("decoding WPC PWPF overlay")?
             .to_rgba8();
@@ -136,6 +150,77 @@ fn metadata(kml: &str) -> (String, String) {
     (issue, valid)
 }
 
+fn kmz_entry(bytes: &[u8], href: &str) -> Option<Vec<u8>> {
+    let wanted = href.trim().trim_start_matches("./").trim_start_matches('/');
+    if wanted.is_empty() {
+        return None;
+    }
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
+    let mut match_name = None;
+    for entry in archive.file_names() {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let norm = entry.trim_start_matches("./").trim_start_matches('/');
+        if norm == wanted || norm.ends_with(&format!("/{wanted}")) {
+            match_name = Some(entry.into_owned());
+            break;
+        }
+    }
+    let mut file = archive.by_name(&match_name?).ok()?;
+    let mut out = Vec::new();
+    file.read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
+fn unescape_xml(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find('&') {
+        out.push_str(&rest[..index]);
+        let tail = &rest[index..];
+        let (value, consumed) = if tail.starts_with("&amp;") {
+            ("&", 5)
+        } else if tail.starts_with("&lt;") {
+            ("<", 4)
+        } else if tail.starts_with("&gt;") {
+            (">", 4)
+        } else if tail.starts_with("&quot;") {
+            ("\"", 6)
+        } else if tail.starts_with("&#39;") {
+            ("'", 5)
+        } else if tail.starts_with("&apos;") {
+            ("'", 6)
+        } else {
+            out.push('&');
+            rest = &tail[1..];
+            continue;
+        };
+        out.push_str(value);
+        rest = &tail[consumed..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Find `<tag>` or `<tag ...>` (without matching `<tagOther>`), returning the
+/// byte offset immediately after the closing `>`.
+fn find_open_tag_end(xml: &str, tag: &str) -> Option<usize> {
+    let prefix = format!("<{tag}");
+    let mut offset = 0;
+    while let Some(rel) = xml[offset..].find(&prefix) {
+        let pos = offset + rel;
+        let after_name = pos + prefix.len();
+        let next = xml.as_bytes().get(after_name).copied();
+        if matches!(next, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+            let gt = xml[after_name..].find('>')?;
+            return Some(after_name + gt + 1);
+        }
+        offset = after_name;
+    }
+    None
+}
+
 fn parse_styles(kml: &str) -> HashMap<String, [u8; 3]> {
     let mut styles = HashMap::new();
     let mut rest = kml;
@@ -147,8 +232,8 @@ fn parse_styles(kml: &str) -> HashMap<String, [u8; 3]> {
         let id = &after[..quote];
         let block_end = after.find("</Style>").unwrap_or(after.len());
         let block = &after[..block_end];
-        if let Some(poly) = block.find("<PolyStyle>") {
-            let poly = &block[poly..];
+        if let Some(poly_start) = find_open_tag_end(block, "PolyStyle") {
+            let poly = &block[poly_start..];
             if let Some(hex) = tag_text(poly, "color")
                 && let Some(rgb) = kml_rgb(&hex)
             {
@@ -163,11 +248,13 @@ fn parse_styles(kml: &str) -> HashMap<String, [u8; 3]> {
 fn parse_features(kml: &str, styles: &HashMap<String, [u8; 3]>) -> Vec<PwpfFeature> {
     let mut features = Vec::new();
     let mut rest = kml;
-    while let Some(start) = rest.find("<Placemark>") {
-        let after = &rest[start + "<Placemark>".len()..];
+    while let Some(body_start) = find_open_tag_end(rest, "Placemark") {
+        let after = &rest[body_start..];
         let end = after.find("</Placemark>").unwrap_or(after.len());
         let block = &after[..end];
-        let label = tag_text(block, "name").unwrap_or_default();
+        let label = tag_text(block, "name")
+            .map(|s| unescape_xml(s.trim()))
+            .unwrap_or_default();
         let style = tag_text(block, "styleUrl")
             .unwrap_or_default()
             .trim()
@@ -190,39 +277,44 @@ fn parse_features(kml: &str, styles: &HashMap<String, [u8; 3]>) -> Vec<PwpfFeatu
 fn placemark_polygons(block: &str) -> Vec<Vec<Vec<(f64, f64)>>> {
     let mut out = Vec::new();
     let mut rest = block;
-    while let Some(start) = rest.find("<Polygon>") {
-        let after = &rest[start + "<Polygon>".len()..];
+    while let Some(body_start) = find_open_tag_end(rest, "Polygon") {
+        let after = &rest[body_start..];
         let end = after.find("</Polygon>").unwrap_or(after.len());
         let polygon = &after[..end];
         let mut rings = Vec::new();
-        if let Some(outer) = polygon.find("<outerBoundaryIs>") {
-            let outer = &polygon[outer..];
-            if let Some(coords) = tag_text(outer, "coordinates") {
+        if let Some(outer_start) = find_open_tag_end(polygon, "outerBoundaryIs") {
+            let outer_after = &polygon[outer_start..];
+            let outer_end = outer_after
+                .find("</outerBoundaryIs>")
+                .unwrap_or(outer_after.len());
+            if let Some(coords) = tag_text(&outer_after[..outer_end], "coordinates") {
                 let points = parse_coordinates(&coords);
                 if points.len() >= 3 {
                     rings.push(points);
                 }
             }
         }
-        // PWPF nests its amount bands: the 1" polygon has the 2"+ area cut
-        // out as an inner boundary. Keep those rings so the fill leaves the
-        // hole open (and the label can avoid it) instead of shading the next
-        // band as if it were part of this one.
-        let mut inner_rest = polygon;
-        while let Some(inner_start) = inner_rest.find("<innerBoundaryIs>") {
-            let inner_after = &inner_rest[inner_start + "<innerBoundaryIs>".len()..];
-            let inner_end = inner_after
-                .find("</innerBoundaryIs>")
-                .unwrap_or(inner_after.len());
-            if let Some(coords) = tag_text(&inner_after[..inner_end], "coordinates") {
-                let points = parse_coordinates(&coords);
-                if points.len() >= 3 {
-                    rings.push(points);
-                }
-            }
-            inner_rest = &inner_after[inner_end..];
-        }
+        // Only keep inner holes when the exterior ring itself is valid; never
+        // promote an inner boundary hole to the exterior ring.
         if !rings.is_empty() {
+            // PWPF nests its amount bands: the 1" polygon has the 2"+ area cut
+            // out as an inner boundary. Keep those rings so the fill leaves the
+            // hole open (and the label can avoid it) instead of shading the next
+            // band as if it were part of this one.
+            let mut inner_rest = polygon;
+            while let Some(inner_body) = find_open_tag_end(inner_rest, "innerBoundaryIs") {
+                let inner_after = &inner_rest[inner_body..];
+                let inner_end = inner_after
+                    .find("</innerBoundaryIs>")
+                    .unwrap_or(inner_after.len());
+                if let Some(coords) = tag_text(&inner_after[..inner_end], "coordinates") {
+                    let points = parse_coordinates(&coords);
+                    if points.len() >= 3 {
+                        rings.push(points);
+                    }
+                }
+                inner_rest = &inner_after[inner_end..];
+            }
             out.push(rings);
         }
         rest = &after[end..];
@@ -236,35 +328,60 @@ fn parse_coordinates(text: &str) -> Vec<(f64, f64)> {
             let mut parts = pos.split(',');
             let lon = parts.next()?.parse::<f64>().ok()?;
             let lat = parts.next()?.parse::<f64>().ok()?;
-            Some((lon, lat))
+            (lon.is_finite() && lat.is_finite()).then_some((lon, lat))
         })
         .collect()
 }
 
 fn ground_overlay(kml: &str) -> Option<(String, [f64; 4])> {
     let mut rest = kml;
-    while let Some(start) = rest.find("<GroundOverlay>") {
-        let after = &rest[start + "<GroundOverlay>".len()..];
+    while let Some(body_start) = find_open_tag_end(rest, "GroundOverlay") {
+        let after = &rest[body_start..];
         let end = after.find("</GroundOverlay>").unwrap_or(after.len());
         let block = &after[..end];
-        if tag_text(block, "name").is_some_and(|name| name.eq_ignore_ascii_case("Product Legend")) {
-            rest = &after[end..];
+        rest = &after[end..];
+        if tag_text(block, "name")
+            .is_some_and(|name| name.trim().eq_ignore_ascii_case("Product Legend"))
+        {
             continue;
         }
-        let href = tag_text(block, "href")?;
-        let south = tag_text(block, "south")?.parse().ok()?;
-        let west = tag_text(block, "west")?.parse().ok()?;
-        let north = tag_text(block, "north")?.parse().ok()?;
-        let east = tag_text(block, "east")?.parse().ok()?;
+        let Some(href) = tag_text(block, "href").map(|s| unescape_xml(s.trim())) else {
+            continue;
+        };
+        if href.is_empty() {
+            continue;
+        }
+        let Some(south) = tag_text(block, "south").and_then(|s| s.trim().parse::<f64>().ok())
+        else {
+            continue;
+        };
+        let Some(west) = tag_text(block, "west").and_then(|s| s.trim().parse::<f64>().ok()) else {
+            continue;
+        };
+        let Some(north) = tag_text(block, "north").and_then(|s| s.trim().parse::<f64>().ok())
+        else {
+            continue;
+        };
+        let Some(east) = tag_text(block, "east").and_then(|s| s.trim().parse::<f64>().ok()) else {
+            continue;
+        };
+        if !(south.is_finite()
+            && west.is_finite()
+            && north.is_finite()
+            && east.is_finite()
+            && north > south
+            && east > west)
+        {
+            continue;
+        }
         return Some((href, [south, west, north, east]));
     }
     None
 }
 
 fn tag_text(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
+    let start = find_open_tag_end(xml, tag)?;
     let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
     let end = xml[start..].find(&close)? + start;
     Some(xml[start..end].to_string())
 }
@@ -272,7 +389,7 @@ fn tag_text(xml: &str, tag: &str) -> Option<String> {
 /// KML colors are `aabbggrr`; keep the RGB part.
 fn kml_rgb(hex: &str) -> Option<[u8; 3]> {
     let hex = hex.trim();
-    if hex.len() < 8 {
+    if hex.len() != 8 || !hex.is_ascii() {
         return None;
     }
     let red = u8::from_str_radix(&hex[6..8], 16).ok()?;

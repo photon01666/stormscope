@@ -28,6 +28,8 @@ pub fn timeline(ui: &mut egui::Ui, app: &mut StormApp) {
             ui.button(label)
         };
         if play.clicked() {
+            app.state.timeline_scrub_last_touch = None;
+            app.state.timeline_scrub_pointer_down = false;
             if playing {
                 app.state.loop_state = LoopState::Paused;
                 // Stopping means "show me now": jump to the newest scan.
@@ -288,7 +290,7 @@ fn futurecast_timeline(ui: &mut egui::Ui, app: &mut StormApp) {
             ui.label(egui::RichText::new(peak_label).small().weak())
                 .on_hover_text("strongest simulated echo in this forecast frame");
         }
-        if loaded < plan_len {
+        if app.state.futurecast_pending && loaded < plan_len {
             ui.add(egui::Spinner::new().size(12.0));
             ui.label(
                 egui::RichText::new(format!("fetching {loaded}/{plan_len}"))
@@ -585,6 +587,8 @@ pub fn downloads_window(ctx: &egui::Context, app: &mut StormApp) {
         let date = local.date_naive();
         app.state.mode = Mode::Archive;
         app.state.loop_state = LoopState::Paused;
+        app.state.ring.clear();
+        app.state.playhead = 0;
         app.state.archive_date = date;
         app.state.archive_minute = local.hour() * 60 + local.minute();
         app.state.archive_jump = Some((target, std::time::Instant::now()));
@@ -605,7 +609,12 @@ fn stamp_full(dt: &chrono::DateTime<chrono::Utc>) -> String {
 
 /// Compute a human frame-time label for a given fps.
 pub fn frame_time_label(fps: f32) -> String {
-    format!("{:.0} fps · {:.2}s/frame", fps, 1.0 / fps.max(1.0))
+    let fps = fps.max(0.1);
+    if fps < 1.0 {
+        format!("{fps:.2} fps · {:.2}s/frame", 1.0 / fps)
+    } else {
+        format!("{fps:.0} fps · {:.2}s/frame", 1.0 / fps)
+    }
 }
 
 #[allow(dead_code)]

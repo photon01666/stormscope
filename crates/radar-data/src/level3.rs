@@ -49,7 +49,10 @@ impl Level3Source {
         let x1 = mercator_x(east);
         let y0 = mercator_y(south);
         let y1 = mercator_y(north);
-        let height = ((f64::from(WIDTH) * (y1 - y0) / (x1 - x0)).round() as u32).max(2);
+        if !(x1 > x0 && y1 > y0) {
+            anyhow::bail!("invalid Level III bbox");
+        }
+        let height = ((f64::from(WIDTH) * (y1 - y0) / (x1 - x0)).round() as u32).clamp(2, 4096);
         let url = format!(
             "https://mesonet.agron.iastate.edu/cgi-bin/wms/nexrad/n0q-t.cgi\
              ?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=nexrad-n0q-wmst\
@@ -95,6 +98,7 @@ fn mercator_x(lon: f64) -> f64 {
 }
 
 fn mercator_y(lat: f64) -> f64 {
+    let lat = lat.clamp(-85.051_128_78, 85.051_128_78);
     6_378_137.0
         * (std::f64::consts::PI / 4.0 + lat.to_radians() / 2.0)
             .tan()

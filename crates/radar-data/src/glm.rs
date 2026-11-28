@@ -86,40 +86,84 @@ impl GlmSource {
             return Err(anyhow!("empty GLM file {key}"));
         }
 
-        // NcFile::open needs a path; overwrite one small scratch file rather
-        // than caching hundreds of MB of 20-second products.
+        // NcFile::open needs a path; use a unique per-call scratch file so
+        // concurrent fetches cannot truncate each other's HDF5 reads, and
+        // clean it up when finished.
         let dir = crate::cache::DiskCache::default_root().join("glm");
         std::fs::create_dir_all(&dir).context("creating the GLM scratch dir")?;
-        let path = dir.join(format!("latest-{bucket}.nc"));
+        static SCRATCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SCRATCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = dir.join(format!("latest-{bucket}.{}.{seq}.nc", std::process::id()));
         std::fs::write(&path, &bytes).context("writing the GLM scratch file")?;
 
-        let file = netcdf_reader::NcFile::open(&path)
-            .with_context(|| format!("opening GLM NetCDF {}", path.display()))?;
-        let lat = file
-            .read_variable_as_f64("flash_lat")
-            .context("GLM flash_lat")?;
-        let lon = file
-            .read_variable_as_f64("flash_lon")
-            .context("GLM flash_lon")?;
-        let offset = file
-            .read_variable_as_f64("flash_time_offset_of_first_event")
-            .context("GLM flash_time_offset_of_first_event")?;
-        let mut strikes = Vec::with_capacity(lat.len().min(lon.len()).min(offset.len()));
-        for ((&la, &lo), &ms) in lat.iter().zip(lon.iter()).zip(offset.iter()) {
-            if !la.is_finite() || !lo.is_finite() || !ms.is_finite() {
-                continue;
+        let read_res = (|| -> Result<Vec<GlmStrike>> {
+            let file = netcdf_reader::NcFile::open(&path)
+                .with_context(|| format!("opening GLM NetCDF {}", path.display()))?;
+            let lat = file
+                .read_variable_as_f64("flash_lat")
+                .context("GLM flash_lat")?;
+            let lon = file
+                .read_variable_as_f64("flash_lon")
+                .context("GLM flash_lon")?;
+            let offset_var = file.variable("flash_time_offset_of_first_event").ok();
+            let is_unsigned = offset_var
+                .and_then(|v| v.attribute("_Unsigned"))
+                .and_then(|a| a.value.as_string())
+                .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+            let scale_factor = offset_var
+                .and_then(|v| v.attribute("scale_factor"))
+                .and_then(|a| a.value.as_f64());
+            let add_offset = offset_var
+                .and_then(|v| v.attribute("add_offset"))
+                .and_then(|a| a.value.as_f64());
+            let units_lower = offset_var
+                .and_then(|v| v.attribute("units"))
+                .and_then(|a| a.value.as_string())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let offset = file
+                .read_variable_as_f64("flash_time_offset_of_first_event")
+                .context("GLM flash_time_offset_of_first_event")?;
+            let mut strikes = Vec::with_capacity(lat.len().min(lon.len()).min(offset.len()));
+            for ((&la, &lo), &raw) in lat.iter().zip(lon.iter()).zip(offset.iter()) {
+                if !la.is_finite() || !lo.is_finite() || !raw.is_finite() {
+                    continue;
+                }
+                if !(-90.0..=90.0).contains(&la) || !(-180.0..=180.0).contains(&lo) {
+                    continue;
+                }
+                // NOAA GOES GLM-L2-LCFA stores flash_time_offset_of_first_event
+                // as packed i16 with _Unsigned="true", scale_factor, add_offset
+                // in seconds since product start (typically -5..+20 s).
+                let unscaled = if is_unsigned {
+                    ((raw.round() as i64) as i16) as u16 as f64
+                } else {
+                    raw
+                };
+                let ms = if scale_factor.is_some() || add_offset.is_some() {
+                    let unpacked =
+                        unscaled * scale_factor.unwrap_or(1.0) + add_offset.unwrap_or(0.0);
+                    if units_lower.starts_with("millisecond") {
+                        unpacked
+                    } else {
+                        unpacked * 1000.0
+                    }
+                } else if units_lower.starts_with("second") {
+                    unscaled * 1000.0
+                } else {
+                    unscaled
+                };
+                let time = start + chrono::Duration::milliseconds(ms.round() as i64);
+                strikes.push(GlmStrike {
+                    lat: la,
+                    lon: lo,
+                    time,
+                });
             }
-            if !(-90.0..=90.0).contains(&la) || !(-180.0..=180.0).contains(&lo) {
-                continue;
-            }
-            // GLM offsets are milliseconds from the product start.
-            let time = start + chrono::Duration::milliseconds(ms.round().max(0.0) as i64);
-            strikes.push(GlmStrike {
-                lat: la,
-                lon: lo,
-                time,
-            });
-        }
+            Ok(strikes)
+        })();
+        let _ = std::fs::remove_file(&path);
+        let strikes = read_res?;
         log::debug!(
             "GLM {label}: {} flashes from {}",
             strikes.len(),

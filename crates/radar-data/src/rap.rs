@@ -78,6 +78,7 @@ impl RapSource {
             ("var_VGRD".to_string(), "on".to_string()),
             ("var_PRES".to_string(), "on".to_string()),
             ("lev_2_m_above_ground".to_string(), "on".to_string()),
+            ("lev_10_m_above_ground".to_string(), "on".to_string()),
             ("lev_surface".to_string(), "on".to_string()),
         ];
         for p in LEVELS {
@@ -116,6 +117,40 @@ impl RapSource {
     }
 }
 
+fn lambert_rotation_rad(grid_def: &grib::GridDefinition, lon_deg: f64) -> Option<f64> {
+    let grib::GridDefinitionTemplateValues::Template30(t) =
+        grib::GridDefinitionTemplateValues::try_from(grid_def).ok()?
+    else {
+        return None;
+    };
+    // GRIB2 Flag Table 3.3 bit 5 (0x08): resolved u/v relative to grid x/y.
+    if (t.resolution_and_component_flags.0 & 0x08) == 0 {
+        return None;
+    }
+    let latin1 = (f64::from(t.latin1) * 1e-6).to_radians();
+    let latin2 = (f64::from(t.latin2) * 1e-6).to_radians();
+    let n = if (latin1 - latin2).abs() < 1e-6 {
+        latin1.sin()
+    } else {
+        let num = latin1.cos().ln() - latin2.cos().ln();
+        let den = (std::f64::consts::FRAC_PI_4 + 0.5 * latin2).tan().ln()
+            - (std::f64::consts::FRAC_PI_4 + 0.5 * latin1).tan().ln();
+        if den.abs() < 1e-9 {
+            latin1.sin()
+        } else {
+            num / den
+        }
+    };
+    let lov_deg = f64::from(t.lov) * 1e-6;
+    let dlon_deg = (lon_deg - lov_deg + 540.0).rem_euclid(360.0) - 180.0;
+    Some(n * dlon_deg.to_radians())
+}
+
+fn rotate_grid_wind(u_grid: f64, v_grid: f64, theta_rad: f64) -> (f64, f64) {
+    let (s, c) = theta_rad.sin_cos();
+    (u_grid * c + v_grid * s, -u_grid * s + v_grid * c)
+}
+
 fn decode_profile(bytes: &[u8], init: DateTime<Utc>, lat: f64, lon: f64) -> Result<Sounding> {
     let grib2 = grib::from_reader(Cursor::new(bytes)).context("parsing RAP GRIB2")?;
     let mut levels: BTreeMap<i32, LevelValues> = BTreeMap::new();
@@ -124,6 +159,9 @@ fn decode_profile(bytes: &[u8], init: DateTime<Utc>, lat: f64, lon: f64) -> Resu
     let mut surface_temp_k: Option<f64> = None;
     let mut two_m_temp_k: Option<f64> = None;
     let mut two_m_rh: Option<f64> = None;
+    let mut ten_m_u: Option<f64> = None;
+    let mut ten_m_v: Option<f64> = None;
+    let mut wind_rot_rad: Option<f64> = None;
 
     for ((_mi, _si), sub) in grib2.iter() {
         let pd = sub.prod_def();
@@ -137,8 +175,12 @@ fn decode_profile(bytes: &[u8], init: DateTime<Utc>, lat: f64, lon: f64) -> Resu
         let is_pressure = fs.surface_type == 100 && level_value.is_finite() && level_value > 0.0;
         let is_surface = fs.surface_type == 1;
         let is_two_m = fs.surface_type == 103 && (level_value - 2.0).abs() < 0.01;
-        if !(is_pressure || is_surface || is_two_m) {
+        let is_ten_m = fs.surface_type == 103 && (level_value - 10.0).abs() < 0.01;
+        if !(is_pressure || is_surface || is_two_m || is_ten_m) {
             continue;
+        }
+        if wind_rot_rad.is_none() && cat == 2 && (num == 2 || num == 3) {
+            wind_rot_rad = lambert_rotation_rad(sub.grid_def(), lon);
         }
         let latlons = sub.latlons().context("RAP lat/lons")?;
         let decoder =
@@ -182,6 +224,14 @@ fn decode_profile(bytes: &[u8], init: DateTime<Utc>, lat: f64, lon: f64) -> Resu
             }
             continue;
         }
+        if is_ten_m {
+            match (cat, num) {
+                (2, 2) => ten_m_u = Some(value),
+                (2, 3) => ten_m_v = Some(value),
+                _ => {}
+            }
+            continue;
+        }
 
         let p = (level_value / 100.0).round() as i32;
         let entry = levels.entry(p).or_default();
@@ -195,12 +245,22 @@ fn decode_profile(bytes: &[u8], init: DateTime<Utc>, lat: f64, lon: f64) -> Resu
         }
     }
 
+    let sfc_p_hpa = surface_pressure_pa.map(|p| p / 100.0);
     let mut out = Vec::new();
     for (p, v) in levels {
-        let (Some(t), Some(rh), Some(z), Some(u), Some(v)) =
+        // Drop subterranean isobaric levels at or below the model surface so
+        // extrapolated 1000 hPa values do not hijack levels[0].
+        if sfc_p_hpa.is_some_and(|sp| p as f64 >= sp - 2.0) {
+            continue;
+        }
+        let (Some(t), Some(rh), Some(z), Some(u_raw), Some(v_raw)) =
             (v.temp_k, v.rh_pct, v.height_m, v.u_ms, v.v_ms)
         else {
             continue;
+        };
+        let (u, v) = match wind_rot_rad {
+            Some(theta) => rotate_grid_wind(u_raw, v_raw, theta),
+            None => (u_raw, v_raw),
         };
         let temp_c = t - 273.15;
         let rh = rh.clamp(0.0, 100.0);
@@ -219,27 +279,43 @@ fn decode_profile(bytes: &[u8], init: DateTime<Utc>, lat: f64, lon: f64) -> Resu
         });
     }
 
+    // Prefer 2 m air temperature (matches 2 m RH) over radiative skin temp.
     if let (Some(p_pa), Some(z), Some(t_k)) = (
         surface_pressure_pa,
         surface_height_m,
-        surface_temp_k.or(two_m_temp_k),
+        two_m_temp_k.or(surface_temp_k),
     ) {
         let temp_c = t_k - 273.15;
         let rh = two_m_rh.unwrap_or(70.0).clamp(0.0, 100.0);
         let p_hpa = p_pa / 100.0;
-        if !out.iter().any(|l| (l.pressure_hpa - p_hpa).abs() < 2.0) {
-            out.push(SoundingLevel {
-                pressure_hpa: p_hpa,
-                height_m: z,
-                temp_c,
-                dewpoint_c: radar_core::sounding::dewpoint(temp_c, rh),
-                rh_pct: rh,
-                wind_speed_ms: 0.0,
-                wind_dir_deg: 0.0,
-                u_ms: 0.0,
-                v_ms: 0.0,
-            });
-        }
+        let (u, v) = match (ten_m_u, ten_m_v) {
+            (Some(u_raw), Some(v_raw)) => match wind_rot_rad {
+                Some(theta) => rotate_grid_wind(u_raw, v_raw, theta),
+                None => (u_raw, v_raw),
+            },
+            _ => out
+                .iter()
+                .max_by(|a, b| a.pressure_hpa.total_cmp(&b.pressure_hpa))
+                .map(|l| (l.u_ms, l.v_ms))
+                .unwrap_or((0.0, 0.0)),
+        };
+        let speed = u.hypot(v);
+        let dir = if speed > 1e-6 {
+            (-u).atan2(-v).to_degrees().rem_euclid(360.0)
+        } else {
+            0.0
+        };
+        out.push(SoundingLevel {
+            pressure_hpa: p_hpa,
+            height_m: z,
+            temp_c,
+            dewpoint_c: radar_core::sounding::dewpoint(temp_c, rh),
+            rh_pct: rh,
+            wind_speed_ms: speed,
+            wind_dir_deg: dir,
+            u_ms: u,
+            v_ms: v,
+        });
     }
     if out.len() < 3 {
         bail!("RAP profile had too few levels ({})", out.len());

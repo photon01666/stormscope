@@ -198,7 +198,9 @@ fn unescape(s: &str) -> String {
 fn field(text: &str, label: &str) -> Option<String> {
     for line in text.lines() {
         let l = line.trim();
-        if l.len() >= label.len() && l[..label.len()].eq_ignore_ascii_case(label) {
+        if l.get(..label.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(label))
+        {
             let rest = &l[label.len()..];
             let value = match rest.find("...") {
                 Some(i) => &rest[i + 3..],
@@ -230,12 +232,15 @@ pub fn parse_mcd_page(html: &str, page: &str, issued: &str) -> Option<Mcd> {
             }
         }
         if forecaster.is_empty() {
-            // `..Lyons/Smith.. 10/15/2026`
+            // `..Lyons/Smith.. 10/15/2026` or `..Lyons.. 10/15/2026`
             if l.starts_with("..") && l.ends_with(|c: char| c.is_ascii_digit()) && l.len() > 12 {
                 let inner = l.trim_matches('.');
                 if let Some((names, _date)) = inner.rsplit_once(' ') {
-                    if names.contains('/') || names.chars().all(|c| c.is_ascii_alphabetic()) {
-                        forecaster = names.trim().trim_matches('.').to_string();
+                    let names = names.trim().trim_matches('.');
+                    if !names.is_empty()
+                        && (names.contains('/') || names.chars().all(|c| c.is_ascii_alphabetic()))
+                    {
+                        forecaster = names.to_string();
                     }
                 }
             }
@@ -314,7 +319,12 @@ pub fn decode_packed_points<'a>(tokens: impl Iterator<Item = &'a str>) -> Vec<(f
         let (Some(d), Some(h)) = (deg.parse::<f64>().ok(), hh.parse::<f64>().ok()) else {
             continue;
         };
-        let lon = d + h / 100.0;
+        let mut lon = d + h / 100.0;
+        // SPC 8-digit LAT...LON drops the leading '1' for longitudes >= 100°W
+        // (e.g. `39610364` = 39.61°N, 103.64°W). CONUS spans ~65°W..125°W.
+        if lon_part.len() == 4 && lon < 50.0 {
+            lon += 100.0;
+        }
         if lon > 180.0 {
             continue;
         }

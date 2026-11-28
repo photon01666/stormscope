@@ -28,7 +28,7 @@ pub fn vad_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) {
     let max_h = super::popup_max_height(ctx, scale);
     let mut open = app.state.vad_open;
     let mut window = egui::Window::new("VAD wind profile")
-        .id(egui::Id::new("stormscope.vad"))
+        .id(app.window_id("stormscope.vad"))
         .default_pos(super::centered_popup_pos(ctx, size))
         .max_width((screen.x - 16.0).max(200.0))
         .min_size(egui::vec2(360.0 * scale, 220.0 * scale));

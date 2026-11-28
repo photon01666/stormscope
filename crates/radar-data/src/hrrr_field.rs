@@ -107,6 +107,11 @@ impl HrrrFieldSource {
         let mut last_error = String::new();
         for back in 0..8 {
             let init = now - Duration::hours(back);
+            let init = init
+                .with_minute(0)
+                .and_then(|t| t.with_second(0))
+                .and_then(|t| t.with_nanosecond(0))
+                .unwrap_or(init);
             match self.fetch_rap(kind, init, hour, bbox) {
                 Ok(field) => return Ok(field),
                 Err(e) => {
@@ -263,12 +268,15 @@ fn decode_field(
     }
     let height = ((width as f64) * (my1 - my0) / (mx1 - mx0))
         .round()
-        .max(2.0) as usize;
+        .clamp(2.0, 2048.0) as usize;
     let mut values = vec![f32::NAN; width * height];
     let mut u = vec![f32::NAN; width * height];
     let mut v = vec![f32::NAN; width * height];
     let grib2 = grib::from_reader(Cursor::new(bytes)).context("parsing HRRR field GRIB2")?;
-    let mut found = false;
+    let mut found_scalar = false;
+    let mut found_u = false;
+    let mut found_v = false;
+    let mut qpf_from_init = false;
     for ((_mi, _si), sub) in grib2.iter() {
         let pd = sub.prod_def();
         let field = match (pd.parameter_category(), pd.parameter_number()) {
@@ -278,12 +286,25 @@ fn decode_field(
             (Some(2), Some(16)) => 4, // VVCSH
             _ => continue,
         };
+        if field == 1 && kind == HrrrFieldKind::Qpf {
+            // HRRR/RAP include both 0..N h run-total APCP (forecast_time == 0)
+            // and 1-hour (N-1)..N h APCP (forecast_time > 0). Prefer the
+            // run-total accumulation and never let a later 1-hour slice
+            // overwrite it.
+            let is_from_init = pd.forecast_time().is_none_or(|ft| ft.value == 0);
+            if qpf_from_init && !is_from_init {
+                continue;
+            }
+            if is_from_init {
+                qpf_from_init = true;
+            }
+        }
         let latlons = sub.latlons().context("computing HRRR field lat/lons")?;
         let decoder =
             grib::Grib2SubmessageDecoder::from(sub).context("building HRRR field decoder")?;
         let vals = decoder.dispatch().context("decoding HRRR field values")?;
         for ((lat, lon), value) in latlons.zip(vals) {
-            if !value.is_finite() || value < -100.0 {
+            if !lat.is_finite() || !lon.is_finite() || !value.is_finite() || value < -100.0 {
                 continue;
             }
             if lat < south || lat > north || lon < west || lon > east {
@@ -300,24 +321,28 @@ fn decode_field(
             match field {
                 1 if kind == HrrrFieldKind::Qpf => {
                     values[idx] = value;
-                    found = true;
+                    found_scalar = true;
                 }
                 2 if kind == HrrrFieldKind::Cape => {
                     values[idx] = value;
-                    found = true;
+                    found_scalar = true;
                 }
                 3 if kind == HrrrFieldKind::Shear => {
                     u[idx] = value;
-                    found = true;
+                    found_u = true;
                 }
                 4 if kind == HrrrFieldKind::Shear => {
                     v[idx] = value;
-                    found = true;
+                    found_v = true;
                 }
                 _ => {}
             }
         }
     }
+    let found = match kind {
+        HrrrFieldKind::Shear => found_u && found_v,
+        _ => found_scalar,
+    };
     if !found {
         bail!("HRRR field {kind:?} was missing from the GRIB subset");
     }
@@ -328,6 +353,14 @@ fn decode_field(
             }
         }
     }
+    // Fill inter-gridpoint NaN holes left by projecting 3 km HRRR / 13 km RAP
+    // points onto the 640-wide Mercator texture so overlays and point probes
+    // are continuous rather than sparse dots.
+    let fill_radius = match model {
+        FieldModel::Rap => 6usize,
+        FieldModel::Hrrr => 3usize,
+    };
+    fill_nan_holes(&mut values, width, height, fill_radius);
     Ok(HrrrField {
         model,
         kind,
@@ -342,6 +375,46 @@ fn decode_field(
         east,
         values,
     })
+}
+
+fn fill_nan_holes(values: &mut [f32], width: usize, height: usize, radius: usize) {
+    if width == 0 || height == 0 || radius == 0 {
+        return;
+    }
+    let src = values.to_vec();
+    let r = radius as isize;
+    for y in 0..height {
+        for x in 0..width {
+            let idx = y * width + x;
+            if src[idx].is_finite() {
+                continue;
+            }
+            let mut best_d2 = isize::MAX;
+            let mut best_v = f32::NAN;
+            let y0 = (y as isize - r).max(0) as usize;
+            let y1 = (y + radius).min(height - 1);
+            let x0 = (x as isize - r).max(0) as usize;
+            let x1 = (x + radius).min(width - 1);
+            for ny in y0..=y1 {
+                let dy = ny as isize - y as isize;
+                for nx in x0..=x1 {
+                    let v = src[ny * width + nx];
+                    if !v.is_finite() {
+                        continue;
+                    }
+                    let dx = nx as isize - x as isize;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_v = v;
+                    }
+                }
+            }
+            if best_v.is_finite() {
+                values[idx] = best_v;
+            }
+        }
+    }
 }
 
 fn merc_x(lon: f64) -> f64 {

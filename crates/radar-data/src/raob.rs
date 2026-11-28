@@ -168,10 +168,10 @@ fn parse_csv(station: &RaobStation, valid: DateTime<Utc>, csv: &str) -> Result<S
     let iwd = col("wind direction_degree");
     let iws = col("wind speed_m/s");
 
-    let mut levels = Vec::new();
+    let mut levels: Vec<(SoundingLevel, bool)> = Vec::new();
     for line in lines {
         let line = line.trim();
-        if line.is_empty() || line.starts_with(',') {
+        if line.is_empty() {
             continue;
         }
         let fields = line.split(',').map(str::trim).collect::<Vec<_>>();
@@ -187,33 +187,49 @@ fn parse_csv(station: &RaobStation, valid: DateTime<Utc>, csv: &str) -> Result<S
         let Some(dewpoint) = field(&fields, id).and_then(|s| s.parse::<f64>().ok()) else {
             continue;
         };
-        if !(pressure.is_finite() && height.is_finite() && temp.is_finite()) {
+        if !(pressure.is_finite()
+            && pressure > 0.0
+            && height.is_finite()
+            && temp.is_finite()
+            && dewpoint.is_finite())
+        {
             continue;
         }
         let rh = irh
             .and_then(|i| field(&fields, i))
             .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
             .unwrap_or_else(|| relative_humidity(temp, dewpoint));
-        let wind_dir = iwd
+        let wind_dir_opt = iwd
             .and_then(|i| field(&fields, i))
             .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(0.0);
-        let wind_speed = iws
+            .filter(|v| v.is_finite());
+        let wind_speed_opt = iws
             .and_then(|i| field(&fields, i))
             .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(0.0);
-        let dir = wind_dir.to_radians();
-        levels.push(SoundingLevel {
-            pressure_hpa: pressure,
-            height_m: height,
-            temp_c: temp,
-            dewpoint_c: dewpoint,
-            rh_pct: rh.clamp(0.0, 100.0),
-            wind_speed_ms: wind_speed.max(0.0),
-            wind_dir_deg: wind_dir.rem_euclid(360.0),
-            u_ms: -wind_speed * dir.sin(),
-            v_ms: -wind_speed * dir.cos(),
-        });
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let (has_wind, ws, wd, u, v) = match (wind_speed_opt, wind_dir_opt) {
+            (Some(ws), Some(wd)) => {
+                let wd = wd.rem_euclid(360.0);
+                let dir = wd.to_radians();
+                (true, ws, wd, -ws * dir.sin(), -ws * dir.cos())
+            }
+            _ => (false, 0.0, 0.0, 0.0, 0.0),
+        };
+        levels.push((
+            SoundingLevel {
+                pressure_hpa: pressure,
+                height_m: height,
+                temp_c: temp,
+                dewpoint_c: dewpoint,
+                rh_pct: rh.clamp(0.0, 100.0),
+                wind_speed_ms: ws,
+                wind_dir_deg: wd,
+                u_ms: u,
+                v_ms: v,
+            },
+            has_wind,
+        ));
     }
     if levels.len() < 3 {
         bail!(
@@ -225,9 +241,54 @@ fn parse_csv(station: &RaobStation, valid: DateTime<Utc>, csv: &str) -> Result<S
     // High-resolution RAOBs can contain thousands of 1-second levels. Five
     // hPa is plenty for a Skew-T and the parcel integration, and keeps the
     // UI thread responsive.
-    levels.sort_by(|a, b| b.pressure_hpa.partial_cmp(&a.pressure_hpa).unwrap());
+    levels.sort_by(|a, b| b.0.pressure_hpa.total_cmp(&a.0.pressure_hpa));
+    // Fill missing winds on thermodynamic-only levels by interpolating between
+    // surrounding wind-bearing levels rather than injecting synthetic 0 m/s.
+    let wind_indices: Vec<usize> = levels
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (_, hw))| hw.then_some(i))
+        .collect();
+    if !wind_indices.is_empty() {
+        for i in 0..levels.len() {
+            if levels[i].1 {
+                continue;
+            }
+            let pos = wind_indices.partition_point(|&wi| wi < i);
+            let (u, v) = match (
+                pos.checked_sub(1).map(|p| wind_indices[p]),
+                wind_indices.get(pos).copied(),
+            ) {
+                (Some(lo), Some(hi)) => {
+                    let dz = levels[hi].0.height_m - levels[lo].0.height_m;
+                    let t = if dz.abs() > 1e-6 {
+                        ((levels[i].0.height_m - levels[lo].0.height_m) / dz).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    };
+                    (
+                        levels[lo].0.u_ms + t * (levels[hi].0.u_ms - levels[lo].0.u_ms),
+                        levels[lo].0.v_ms + t * (levels[hi].0.v_ms - levels[lo].0.v_ms),
+                    )
+                }
+                (Some(lo), None) => (levels[lo].0.u_ms, levels[lo].0.v_ms),
+                (None, Some(hi)) => (levels[hi].0.u_ms, levels[hi].0.v_ms),
+                (None, None) => (0.0, 0.0),
+            };
+            let ws = u.hypot(v);
+            let wd = if ws > 1e-6 {
+                (-u).atan2(-v).to_degrees().rem_euclid(360.0)
+            } else {
+                0.0
+            };
+            levels[i].0.u_ms = u;
+            levels[i].0.v_ms = v;
+            levels[i].0.wind_speed_ms = ws;
+            levels[i].0.wind_dir_deg = wd;
+        }
+    }
     let mut thinned: Vec<SoundingLevel> = Vec::with_capacity(256);
-    for level in levels {
+    for (level, _) in levels {
         let keep = thinned
             .last()
             .is_none_or(|last| (last.pressure_hpa - level.pressure_hpa).abs() >= 5.0);
@@ -262,9 +323,7 @@ fn relative_humidity(temp_c: f64, dewpoint_c: f64) -> f64 {
 }
 
 fn distance_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    let dy = (lat2 - lat1) * 111.32;
-    let dx = (lon2 - lon1) * 111.32 * ((lat1 + lat2) * 0.5).to_radians().cos();
-    (dx * dx + dy * dy).sqrt()
+    radar_core::sites::haversine_km(lat1, lon1, lat2, lon2)
 }
 
 fn urlencode(s: &str) -> String {

@@ -49,8 +49,21 @@ impl Default for AiConfig {
 
 impl AiConfig {
     pub fn is_anthropic(&self) -> bool {
-        let base = self.base_url.trim().to_ascii_lowercase();
-        base.contains("anthropic.com")
+        let trimmed = self.base_url.trim().trim_end_matches('/');
+        let Ok(url) = reqwest::Url::parse(trimmed) else {
+            return false;
+        };
+        let path = url.path().trim_end_matches('/');
+        if path.ends_with("/chat/completions") {
+            return false;
+        }
+        if path.ends_with("/messages") {
+            return true;
+        }
+        url.host_str().is_some_and(|host| {
+            let host = host.to_ascii_lowercase();
+            host == "anthropic.com" || host.ends_with(".anthropic.com")
+        })
     }
 
     /// The URL to POST to. Accepts a base with or without `/v1`, or a full
@@ -80,10 +93,19 @@ impl AiConfig {
         let Ok(url) = reqwest::Url::parse(self.base_url.trim()) else {
             return false;
         };
-        match url.host_str() {
-            Some("localhost" | "127.0.0.1" | "::1" | "0.0.0.0") => true,
-            _ => false,
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        if host.eq_ignore_ascii_case("localhost") {
+            return true;
         }
+        let ip_str = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        ip_str
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
     }
 
     pub fn is_configured(&self) -> bool {
@@ -238,6 +260,10 @@ fn anthropic_messages_json(history: &[ChatTurn], user: &str) -> serde_json::Valu
         } else {
             "user"
         };
+        // Anthropic's Messages API requires conversations to start with a user turn.
+        if messages.is_empty() && role == "assistant" {
+            continue;
+        }
         if let Some((last_role, last_content)) = messages.last_mut()
             && last_role == role
         {
@@ -620,7 +646,7 @@ mod tests {
             request
         });
         let config = AiConfig {
-            base_url: format!("http://anthropic.com@{addr}/v1"),
+            base_url: format!("http://{addr}/v1/messages"),
             model: "claude-test".into(),
             api_key: "sk-ant-test".into(),
             max_tokens: 32,

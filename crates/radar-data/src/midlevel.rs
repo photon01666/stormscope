@@ -126,6 +126,7 @@ fn decode_frame(bytes: &[u8], init: DateTime<Utc>, hour: u16) -> Result<MidLevel
     let mut hgt = vec![f32::NAN; WIDTH * height];
     let grib2 = grib::from_reader(Cursor::new(bytes)).context("parsing HRRR 500 mb GRIB2")?;
     let mut found = [false; 3];
+    let mut lambert_rot: Option<(f64, f64)> = None; // (cone_n, lov_deg)
     for ((_mi, _si), sub) in grib2.iter() {
         let pd = sub.prod_def();
         let (Some(cat), Some(num)) = (pd.parameter_category(), pd.parameter_number()) else {
@@ -143,6 +144,28 @@ fn decode_frame(bytes: &[u8], init: DateTime<Utc>, hour: u16) -> Result<MidLevel
             (3, 5) => 2,
             _ => continue,
         };
+        if lambert_rot.is_none()
+            && (slot == 0 || slot == 1)
+            && let Ok(grib::GridDefinitionTemplateValues::Template30(t)) =
+                grib::GridDefinitionTemplateValues::try_from(sub.grid_def())
+            && (t.resolution_and_component_flags.0 & 0x08) != 0
+        {
+            let latin1 = (f64::from(t.latin1) * 1e-6).to_radians();
+            let latin2 = (f64::from(t.latin2) * 1e-6).to_radians();
+            let n = if (latin1 - latin2).abs() < 1e-6 {
+                latin1.sin()
+            } else {
+                let num = latin1.cos().ln() - latin2.cos().ln();
+                let den = (std::f64::consts::FRAC_PI_4 + 0.5 * latin2).tan().ln()
+                    - (std::f64::consts::FRAC_PI_4 + 0.5 * latin1).tan().ln();
+                if den.abs() < 1e-9 {
+                    latin1.sin()
+                } else {
+                    num / den
+                }
+            };
+            lambert_rot = Some((n, f64::from(t.lov) * 1e-6));
+        }
         let latlons = sub.latlons().context("HRRR 500 mb lat/lons")?;
         let decoder =
             grib::Grib2SubmessageDecoder::from(sub).context("building HRRR 500 mb decoder")?;
@@ -173,6 +196,25 @@ fn decode_frame(bytes: &[u8], init: DateTime<Utc>, hour: u16) -> Result<MidLevel
     }
     if found.iter().any(|v| !*v) {
         bail!("HRRR 500 mb subset was missing U, V or height");
+    }
+    // Rotate grid-relative Lambert winds to true Earth-relative East/North so
+    // wind barbs align with the Web Mercator basemap near CONUS coasts.
+    if let Some((n, lov_deg)) = lambert_rot {
+        for y in 0..height {
+            for x in 0..WIDTH {
+                let idx = y * WIDTH + x;
+                if !(u[idx].is_finite() && v[idx].is_finite()) {
+                    continue;
+                }
+                let mx = mx0 + (x as f64 / (WIDTH.saturating_sub(1) as f64).max(1.0)) * (mx1 - mx0);
+                let lon_deg = inv_merc_x(mx);
+                let dlon_deg = (lon_deg - lov_deg + 540.0).rem_euclid(360.0) - 180.0;
+                let (s, c) = (n * dlon_deg.to_radians()).sin_cos();
+                let (ug, vg) = (f64::from(u[idx]), f64::from(v[idx]));
+                u[idx] = (ug * c + vg * s) as f32;
+                v[idx] = (-ug * s + vg * c) as f32;
+            }
+        }
     }
     let mut speed = vec![f32::NAN; u.len()];
     for i in 0..u.len() {

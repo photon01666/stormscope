@@ -74,6 +74,13 @@ pub fn decode_volume_file(bytes: &[u8]) -> Result<Volume, DecodeError> {
         .decompress()
         .map_err(|e| DecodeError::Other(e.into()))?;
 
+    if file.data().len() < size_of::<Header>() {
+        return Err(DecodeError::Unsupported(format!(
+            "decompressed Archive II file too small ({} bytes)",
+            file.data().len()
+        )));
+    }
+
     let head = ArchiveHead::from_header(file.header());
     let records = file.records().map_err(|e| DecodeError::Other(e.into()))?;
 
@@ -146,7 +153,10 @@ fn split_ldm_records(data: &[u8]) -> Result<Vec<Record<'_>>, DecodeError> {
             log::warn!("zero-size LDM record at byte {pos}; stopping");
             break;
         }
-        let end = pos + 4 + size;
+        let Some(end) = pos.checked_add(4).and_then(|p| p.checked_add(size)) else {
+            log::warn!("LDM record size overflow at byte {pos}; stopping");
+            break;
+        };
         if end > data.len() {
             log::warn!(
                 "truncated LDM record at byte {pos} (need {end}, have {}); stopping",
@@ -404,6 +414,11 @@ fn radial_from_legacy(m: &Message1<'_>) -> RawRadial {
     let dopp_range_m = m.doppler_first_gate_range().unsigned_abs() as f32;
     let dopp_gate_m = m.doppler_gate_interval() as f32;
 
+    // Per WSR-88D ICD 2620010H, raw DN 0 = Below Threshold and DN 1 = Range
+    // Folded; map both to 0 (no data) so downstream products do not decode
+    // range-folded gates as extreme physical values (e.g. -64 m/s velocity).
+    let mask_legacy = |&b: &u8| if b <= 1 { 0i16 } else { b as i16 };
+
     if let Some(gates) = m.reflectivity_gates() {
         moments.push(RawMoment {
             kind: Moment::Reflectivity,
@@ -412,7 +427,7 @@ fn radial_from_legacy(m: &Message1<'_>) -> RawRadial {
             threshold: 0.0,
             range_start_m: surv_range_m,
             gate_size_m: surv_gate_m,
-            gates: gates.iter().map(|&b| b as i16).collect(),
+            gates: gates.iter().map(mask_legacy).collect(),
         });
     }
     // Legacy velocity uses 0.5 or 1.0 m/s resolution (scale 2.0 or 1.0).
@@ -429,7 +444,7 @@ fn radial_from_legacy(m: &Message1<'_>) -> RawRadial {
             threshold: 0.0,
             range_start_m: dopp_range_m,
             gate_size_m: dopp_gate_m,
-            gates: gates.iter().map(|&b| b as i16).collect(),
+            gates: gates.iter().map(mask_legacy).collect(),
         });
     }
     if let Some(gates) = m.spectrum_width_gates() {
@@ -440,7 +455,7 @@ fn radial_from_legacy(m: &Message1<'_>) -> RawRadial {
             threshold: 0.0,
             range_start_m: dopp_range_m,
             gate_size_m: dopp_gate_m,
-            gates: gates.iter().map(|&b| b as i16).collect(),
+            gates: gates.iter().map(mask_legacy).collect(),
         });
     }
 
@@ -469,6 +484,16 @@ fn generic_to_raw(kind: Moment, block: &GenericDataBlock<'_>) -> Option<RawMomen
 
     let gate_count = header.number_of_data_moment_gates() as usize;
     let mut gates = decode_gates(block.encoded_values(), word_size_bytes, gate_count);
+    // Per WSR-88D ICD 2620010H, DN 0 = Below Threshold and DN 1 = Range Folded
+    // for scaled moments. Map DN 1 to 0 so range-folded gates are not decoded
+    // as extreme physical values (e.g. -64 m/s velocity or 0.205 CC).
+    if header.scale() != 0.0 {
+        for dn in &mut gates {
+            if *dn == 1 {
+                *dn = 0;
+            }
+        }
+    }
     // Defensive: pad/truncate so the row length always matches gate_count.
     gates.resize(gate_count, 0);
 
@@ -476,8 +501,8 @@ fn generic_to_raw(kind: Moment, block: &GenericDataBlock<'_>) -> Option<RawMomen
         kind,
         scale: header.scale(),
         offset: header.offset(),
-        // SNR threshold is a signed value scaled by 10 (-12.0..20.0 dB).
-        threshold: header.snr_threshold_raw() as f32 * 0.1,
+        // Per WSR-88D ICD Table XVII-E, SNR threshold is in 1/8 dB (0.125 dB) increments.
+        threshold: header.snr_threshold_raw() as f32 * 0.125,
         range_start_m: header.data_moment_range_raw() as f32,
         gate_size_m: header.data_moment_range_sample_interval_raw() as f32,
         gates,
@@ -601,9 +626,14 @@ fn build_sweep(radials: Vec<RawRadial>, vcp: Option<&VcpInfo>) -> Sweep {
 /// negative KDP keeps encoding cleanly.
 fn derive_kdp_from_phi(phi: Option<&MomentData>) -> Option<MomentData> {
     let phi = phi?;
+    if phi.gate_count == 0 || phi.ray_count == 0 {
+        return None;
+    }
+    // 0.05 deg/km resolution, offset 200 -> encodes -9.95..+1600 deg/km cleanly
+    // while keeping DN 0 as below-threshold sentinel.
     let cal = MomentCalibration {
-        scale: 2.0,
-        offset: 2.0,
+        scale: 20.0,
+        offset: 200.0,
         threshold: 0.0,
     };
     let dgate_km = (phi.gate_size_m / 1000.0).max(1.0e-4);
@@ -617,16 +647,25 @@ fn derive_kdp_from_phi(phi: Option<&MomentData>) -> Option<MomentData> {
             let mut sy = 0.0f64;
             let mut sxx = 0.0f64;
             let mut sxy = 0.0f64;
+            let mut prev_unwrapped: Option<f64> = None;
             for g in lo..=hi {
                 let Some(v) = phi.value(ray, g) else {
                     continue;
                 };
+                // Unwrap modulo-360° PHI steps across the regression window so
+                // 359° -> 1° phase wraps do not create huge negative KDP spikes.
+                let v_f64 = f64::from(v);
+                let unwrapped = match prev_unwrapped {
+                    Some(prev) => prev + (v_f64 - prev + 180.0).rem_euclid(360.0) - 180.0,
+                    None => v_f64,
+                };
+                prev_unwrapped = Some(unwrapped);
                 let x = (g as f64 - gate as f64) * f64::from(dgate_km);
                 n += 1;
                 sx += x;
-                sy += f64::from(v);
+                sy += unwrapped;
                 sxx += x * x;
-                sxy += x * f64::from(v);
+                sxy += x * unwrapped;
             }
             if n < 5 {
                 continue;
@@ -639,7 +678,7 @@ fn derive_kdp_from_phi(phi: Option<&MomentData>) -> Option<MomentData> {
             let kdp = (0.5 * slope) as f32;
             let dn = (f64::from(kdp) * f64::from(cal.scale) + f64::from(cal.offset))
                 .round()
-                .clamp(1.0, 250.0) as i16;
+                .clamp(1.0, i16::MAX as f64) as i16;
             data[ray * phi.gate_count + gate] = dn;
         }
     }
@@ -760,10 +799,58 @@ mod tests {
         };
         let kdp = derive_kdp_from_phi(Some(&phi_m)).expect("derived");
         assert_eq!(kdp.kind, Moment::SpecificDifferentialPhase);
-        // Mid-ray gate: expect ~1.0 deg/km (DN 2 + 1*2 = 4).
-        let dn = kdp.data[(ray_count / 2) * gate_count + gate_count / 2];
-        assert!(dn >= 3 && dn <= 5, "unexpected KDP DN {dn}");
         let value = kdp.value(ray_count / 2, gate_count / 2).unwrap();
-        assert!((value - 1.0).abs() < 0.2, "expected ~1 deg/km, got {value}");
+        assert!((value - 1.0).abs() < 0.1, "expected ~1 deg/km, got {value}");
+    }
+
+    #[test]
+    fn kdp_unwraps_phi_across_360_boundary() {
+        use radar_core::{MomentCalibration, MomentData};
+        // PHI ramps at 4 deg/km (1 deg/gate) across 355° -> 360°/0° -> 15°: KDP = 2.0 deg/km.
+        let cal = MomentCalibration {
+            scale: 1.0,
+            offset: 2.0,
+            threshold: 0.0,
+        };
+        let gate_count = 30usize;
+        let phi: Vec<i16> = (0..gate_count)
+            .map(|g| {
+                let deg = (345.0 + g as f32).rem_euclid(360.0);
+                (deg + 2.0).round() as i16
+            })
+            .collect();
+        let phi_m = MomentData {
+            kind: Moment::DifferentialPhase,
+            calibration: cal,
+            range_start_m: 0.0,
+            gate_size_m: 250.0,
+            gate_count,
+            ray_count: 1,
+            data: phi,
+        };
+        let kdp = derive_kdp_from_phi(Some(&phi_m)).expect("derived");
+        let wrap_val = kdp.value(0, 15).expect("value right on 360° wrap");
+        assert!(
+            (wrap_val - 2.0).abs() < 0.15,
+            "expected ~2.0 deg/km across 360° wrap, got {wrap_val}"
+        );
+    }
+
+    #[test]
+    fn short_gzipped_archive_returns_err_instead_of_panicking() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+        // Build a valid gzip payload >= 24 bytes (via extra header / padding) that
+        // decompresses to fewer than 24 bytes.
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"too short").unwrap();
+        let mut gz = enc.finish().unwrap();
+        // Append trailing zeros or a second tiny gzip member so bytes.len() >= 24.
+        let mut enc2 = GzEncoder::new(Vec::new(), Compression::default());
+        enc2.write_all(b"!").unwrap();
+        gz.extend_from_slice(&enc2.finish().unwrap());
+        assert!(gz.len() >= 24);
+        assert!(decode_volume_file(&gz).is_err());
     }
 }

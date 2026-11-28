@@ -100,14 +100,14 @@ impl Frame {
     /// floor; the UI's color table then draws nothing.
     pub fn dbz_at(&self, lat: f64, lon: f64) -> Option<f32> {
         let (x, y) = self.pixel_at(lat, lon)?;
-        let q = self.dbz[y * self.width + x];
+        let q = *self.dbz.get(y.checked_mul(self.width)?.checked_add(x)?)?;
         (q != 0).then_some(q as f32 - 32.0)
     }
 
     /// HRRR categorical precipitation type at a point, when available.
     pub fn ptype_at(&self, lat: f64, lon: f64) -> Option<u8> {
         let (x, y) = self.pixel_at(lat, lon)?;
-        let t = self.ptype[y * self.width + x];
+        let t = *self.ptype.get(y.checked_mul(self.width)?.checked_add(x)?)?;
         (t != 0).then_some(t)
     }
 
@@ -127,6 +127,9 @@ impl Frame {
         }
         let x0 = merc_x(self.west);
         let x1 = merc_x(self.east);
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
         let y0 = merc_y(self.south);
         let y1 = merc_y(self.north);
         if x1 <= x0 || y1 <= y0 {
@@ -282,15 +285,13 @@ impl FuturecastSource {
                 Ok(bytes)
             }
             Ok(bytes) => {
-                log::warn!(
-                    "Futurecast: NOMADS returned {} bytes that are not GRIB; trying S3",
+                bail!(
+                    "Futurecast f{hour:02}: S3 failed and NOMADS returned {} non-GRIB bytes",
                     bytes.len()
-                );
-                self.fetch_s3(init, hour)
+                )
             }
             Err(e) => {
-                log::warn!("Futurecast: NOMADS f{:02} failed ({e:#}); trying S3", hour);
-                self.fetch_s3(init, hour)
+                Err(e).with_context(|| format!("Futurecast f{hour:02}: S3 and NOMADS failed"))
             }
         }
     }
@@ -356,7 +357,9 @@ impl FuturecastSource {
         if let (Some((start, _)), Some((_, end))) = (
             field_byte_range(&idx, "CSNOW"),
             field_byte_range(&idx, "CRAIN"),
-        ) {
+        ) && end >= start
+            && (end - start) < 256 * 1024
+        {
             match self.range_bytes(&url, start, Some(end)) {
                 Ok(tail) if tail.starts_with(b"GRIB") && tail.len() < 256 * 1024 => {
                     out.extend_from_slice(&tail);
@@ -543,7 +546,7 @@ fn decode_frame(
         let values = decoder.dispatch().context("decoding HRRR field values")?;
         for ((lat, lon), value) in latlons.zip(values) {
             points += 1;
-            if !value.is_finite() || value < -90.0 {
+            if !lat.is_finite() || !lon.is_finite() || !value.is_finite() || value < -90.0 {
                 continue;
             }
             if lat < south || lat > north || lon < west || lon > east {
@@ -563,7 +566,10 @@ fn decode_frame(
             match field {
                 Field::Refc => {
                     // 0 is reserved for "no grid sample"; real values 1..255.
-                    dbz[i] = ((value + 32.0).clamp(1.0, 255.0)).round() as u8;
+                    // Keep the peak echo when multiple HRRR grid points land
+                    // on the same output pixel.
+                    let q = ((value + 32.0).clamp(1.0, 255.0)).round() as u8;
+                    dbz[i] = dbz[i].max(q);
                     inside += 1;
                 }
                 Field::Rain | Field::Snow | Field::Ice | Field::Fzra => {

@@ -136,7 +136,7 @@ impl SoundingSource {
             };
             if levels
                 .first()
-                .is_some_and(|s| *p as f64 > s.pressure_hpa + 2.0)
+                .is_some_and(|s| *p as f64 >= s.pressure_hpa - 2.0)
             {
                 continue;
             }
@@ -290,10 +290,7 @@ fn levels_at(hourly: &Value, idx: usize, elevation: f64) -> Vec<SoundingLevel> {
         let (Some(t), Some(rh), Some(ws), Some(wd), Some(z)) = (t, rh, ws, wd, z) else {
             continue;
         };
-        if levels
-            .first()
-            .is_some_and(|s| *p as f64 > s.pressure_hpa + 2.0)
-        {
+        if sp.is_some_and(|s| *p as f64 >= s - 2.0) {
             continue;
         }
         let td = radar_core::sounding::dewpoint(t, rh);

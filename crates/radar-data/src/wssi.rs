@@ -67,6 +67,13 @@ pub fn parse_wssi(
     period: WssiPeriod,
     fc: &serde_json::Value,
 ) -> Result<WssiLayer> {
+    if let Some(err) = fc.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("ArcGIS error");
+        bail!("WPC WSSI returned error: {msg}");
+    }
     let features_json = fc
         .get("features")
         .and_then(|f| f.as_array())
@@ -134,15 +141,20 @@ fn geometry_polygons(geometry: Option<&serde_json::Value>) -> Vec<Vec<Vec<(f64, 
 }
 
 fn one_polygon(polygon: &serde_json::Value) -> Option<Vec<Vec<(f64, f64)>>> {
-    let mut rings = Vec::new();
-    for ring in polygon.as_array()? {
+    let mut iter = polygon.as_array()?.iter();
+    let exterior = ring_from_json(iter.next()?)?;
+    if exterior.len() < 3 {
+        return None;
+    }
+    let mut rings = vec![exterior];
+    for ring in iter {
         if let Some(r) = ring_from_json(ring)
             && r.len() >= 3
         {
             rings.push(r);
         }
     }
-    if rings.is_empty() { None } else { Some(rings) }
+    Some(rings)
 }
 
 fn ring_from_json(ring: &serde_json::Value) -> Option<Vec<(f64, f64)>> {
@@ -150,7 +162,12 @@ fn ring_from_json(ring: &serde_json::Value) -> Option<Vec<(f64, f64)>> {
     let mut out = Vec::with_capacity(arr.len());
     for pos in arr {
         let p = pos.as_array()?;
-        out.push((p.first()?.as_f64()?, p.get(1)?.as_f64()?));
+        let lon = p.first()?.as_f64()?;
+        let lat = p.get(1)?.as_f64()?;
+        if !(lon.is_finite() && lat.is_finite()) {
+            return None;
+        }
+        out.push((lon, lat));
     }
     Some(out)
 }

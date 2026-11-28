@@ -210,7 +210,7 @@ fn rasterize_impl<const PM: bool>(
             continue;
         }
         let row_base = ray * md.gate_count;
-        if row_base >= md.data.len() {
+        if row_base.saturating_add(md.gate_count) > md.data.len() {
             break; // truncated data block
         }
         for gate in 0..md.gate_count {
@@ -502,8 +502,8 @@ impl GateGeometry {
             return None;
         }
         let az = &sweep.azimuths_deg;
-        let n = self.ray_count;
-        if az.is_empty() || n == 0 {
+        let n = self.azimuths.len();
+        if az.is_empty() || n == 0 || n != self.ray_count {
             return None;
         }
         // Same phase (up to last-bit jitter): identity mapping.
@@ -512,7 +512,7 @@ impl GateGeometry {
                 .azimuths
                 .iter()
                 .zip(az.iter())
-                .all(|(a, b)| angle_delta(*a, *b).abs() <= 0.001)
+                .all(|(a, b)| a.is_finite() && b.is_finite() && angle_delta(*a, *b).abs() <= 0.001)
         {
             return Some(RowMap::Identity);
         }
@@ -535,27 +535,36 @@ impl GateGeometry {
             }
             (best, best_d)
         };
+        if !az[0].is_finite() {
+            return None;
+        }
         let (mut cursor, first_d) = nearest_to(az[0]);
-        if first_d > REMAP_TOL_DEG {
+        if !(first_d <= REMAP_TOL_DEG) {
             return None;
         }
         let mut rows = vec![0u32; az.len()];
         for (j, a) in az.iter().enumerate() {
-            let mut best_d = angle_delta(self.azimuths[cursor], *a).abs();
+            if !a.is_finite() {
+                return None;
+            }
+            let base = cursor;
+            let mut best_i = base;
+            let mut best_d = angle_delta(self.azimuths[base], *a).abs();
             for step in 1..=3 {
-                let i = (cursor + step) % n;
+                let i = (base + step) % n;
                 let d = angle_delta(self.azimuths[i], *a).abs();
                 if d < best_d {
-                    cursor = i;
+                    best_i = i;
                     best_d = d;
                 }
             }
-            if best_d > REMAP_TOL_DEG {
+            if !(best_d <= REMAP_TOL_DEG) {
                 return None; // not this layout
             }
+            cursor = best_i;
             rows[j] = cursor as u32;
         }
-        if rows.iter().enumerate().all(|(j, &i)| i as usize == j) {
+        if rows.len() == n && rows.iter().enumerate().all(|(j, &i)| i as usize == j) {
             return Some(RowMap::Identity);
         }
         Some(RowMap::Remapped(rows))
@@ -599,7 +608,7 @@ pub fn rasterize_sweep_from_geometry_pm(
     let Some(md) = sweep.moment(moment) else {
         return;
     };
-    if md.ray_count != geom.ray_count || md.gate_count != geom.gate_count {
+    if md.gate_count != geom.gate_count {
         log::warn!(
             "rasterize_sweep_from_geometry_pm: geometry {}x{} does not fit moment {}x{}",
             geom.ray_count,
@@ -630,7 +639,7 @@ pub fn rasterize_sweep_from_geometry_pm(
     let rmin = MIN_GATE_RADIUS_PX * s;
     let rmax = MAX_GATE_RADIUS_PX * s;
 
-    for ray in 0..geom.ray_count {
+    for ray in 0..md.ray_count {
         // Table row for this ray's azimuth phase.
         let table_row = match rows {
             RowMap::Identity => ray,
@@ -639,9 +648,12 @@ pub fn rasterize_sweep_from_geometry_pm(
                 None => break, // row map shorter than the sweep: unusable
             },
         };
+        if table_row >= geom.ray_count {
+            continue;
+        }
         let row = table_row * geom.gate_count;
         let row_base = ray * md.gate_count;
-        if row_base >= md.data.len() {
+        if row_base.saturating_add(md.gate_count) > md.data.len() {
             break;
         }
         for gate in 0..geom.gate_count {

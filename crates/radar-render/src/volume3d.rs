@@ -201,7 +201,15 @@ pub fn build_volume_mesh(volume: &Volume, filter: &MeshFilter) -> VolumeMesh {
             continue;
         }
         let first = mesh.vertices.len() as u32;
-        let elev = sweep.elevation_measured_deg;
+        let elev =
+            if sweep.elevation_measured_deg.is_finite() && sweep.elevation_measured_deg != 0.0 {
+                sweep.elevation_measured_deg
+            } else {
+                sweep.elevation_deg
+            };
+        if !md.calibration.scale.is_finite() || md.calibration.scale == 0.0 {
+            continue;
+        }
 
         // --- bin rays into evenly spaced azimuth columns, averaged ---------
         // Super-resolution rays are 0.25–0.5° apart; a 2° column therefore
@@ -215,14 +223,21 @@ pub fn build_volume_mesh(volume: &Volume, filter: &MeshFilter) -> VolumeMesh {
                 .get(ray)
                 .copied()
                 .unwrap_or(ray as f32 * sweep.azimuth_width_deg);
+            if !az.is_finite() {
+                continue;
+            }
+            let Some(row) = md.data.get(ray * md.gate_count..(ray + 1) * md.gate_count) else {
+                break;
+            };
             let col = ((az.rem_euclid(360.0) / az_step).round() as usize) % n_az;
-            let row = &md.data[ray * md.gate_count..(ray + 1) * md.gate_count];
             let base = col * md.gate_count;
             for (g, &dn) in row.iter().enumerate() {
                 if dn != 0 {
                     let v = (dn as f32 - md.calibration.offset) / md.calibration.scale;
-                    sums[base + g] += v;
-                    counts[base + g] = counts[base + g].saturating_add(1);
+                    if v.is_finite() {
+                        sums[base + g] += v;
+                        counts[base + g] = counts[base + g].saturating_add(1);
+                    }
                 }
             }
         }
@@ -251,20 +266,12 @@ pub fn build_volume_mesh(volume: &Volume, filter: &MeshFilter) -> VolumeMesh {
             let mut row_pts = Vec::with_capacity(rows);
             for j in 0..rows {
                 let r_km = range_start_km + j as f32 * range_step;
-                let value = {
-                    let g = ((r_km - range_start_km) / gate_size_km - 0.5)
-                        .round()
-                        .clamp(0.0, (md.gate_count - 1) as f32)
-                        as usize;
-                    grid[col * md.gate_count + g]
-                };
                 let ground_km = r_km * elev.to_radians().cos();
                 let z = beam_height_km(r_km, elev);
-                row_pts.push([
-                    ground_km * sin_a,
-                    ground_km * cos_a,
-                    if value.is_finite() { z } else { f32::NAN },
-                ]);
+                // Store the true cone height even on no-data cells so neighbor
+                // finite-difference normals stay finite along echo edges
+                // (visibility and triangles are gated on `value.is_finite()`).
+                row_pts.push([ground_km * sin_a, ground_km * cos_a, z]);
             }
             cols.push(row_pts);
         }
@@ -358,12 +365,12 @@ pub fn build_volume_mesh(volume: &Volume, filter: &MeshFilter) -> VolumeMesh {
                 elevation_deg: sweep.elevation_deg,
                 indices: tilt_index_start..tilt_index_end,
             });
+            if mesh.tilts.len() == 1 {
+                mesh.lowest_elev_deg = sweep.elevation_deg;
+            }
+            mesh.highest_elev_deg = sweep.elevation_deg;
         }
         mesh.max_range_km = mesh.max_range_km.max(max_gate_range_km);
-        if mesh.tilts.len() == 1 {
-            mesh.lowest_elev_deg = sweep.elevation_deg;
-        }
-        mesh.highest_elev_deg = sweep.elevation_deg;
     }
 
     mesh
@@ -447,13 +454,21 @@ pub fn ground_tile_keys_at(
     };
     let (x0, x1) = (lon2x(site_lon - lon_span), lon2x(site_lon + lon_span));
     let (y0, y1) = (lat2y(site_lat + lat_span), lat2y(site_lat - lat_span));
+    let n_i64 = n as i64;
     let mut out = Vec::new();
     for y in y0..=y1 {
-        for x in x0..=x1 {
-            if y < 0 || x < 0 || y >= n as i64 || x >= n as i64 {
-                continue;
+        if y < 0 || y >= n_i64 {
+            continue;
+        }
+        if x1 - x0 + 1 >= n_i64 {
+            for x in 0..n_i64 {
+                out.push((zoom, x as u32, y as u32));
             }
-            out.push((zoom, x as u32, y as u32));
+        } else {
+            for x in x0..=x1 {
+                let wx = x.rem_euclid(n_i64) as u32;
+                out.push((zoom, wx, y as u32));
+            }
         }
     }
     out
@@ -468,8 +483,12 @@ pub fn ground_tile_keys_at(
 pub fn ground_tile_bounds_km(key: (u8, u32, u32), site_lat: f64, site_lon: f64) -> [f32; 4] {
     let (z, x, y) = key;
     let n = 2f64.powi(i32::from(z));
-    let lon0 = x as f64 / n * 360.0 - 180.0;
-    let lon1 = (x + 1) as f64 / n * 360.0 - 180.0;
+    let tile_lon_span = 360.0 / n;
+    let lon_center = (x as f64 + 0.5) * tile_lon_span - 180.0;
+    // Shortest signed longitude offset across the ±180° antimeridian.
+    let dlon_center = (lon_center - site_lon + 180.0).rem_euclid(360.0) - 180.0;
+    let dlon0 = dlon_center - 0.5 * tile_lon_span;
+    let dlon1 = dlon_center + 0.5 * tile_lon_span;
     let lat_at = |yy: f64| {
         (std::f64::consts::PI * (1.0 - 2.0 * yy / n))
             .sinh()
@@ -479,9 +498,9 @@ pub fn ground_tile_bounds_km(key: (u8, u32, u32), site_lat: f64, site_lon: f64) 
     let km_per_deg_lon = 111.32 * site_lat.to_radians().cos();
     let km_per_deg_lat = 110.574;
     [
-        ((lon0 - site_lon) * km_per_deg_lon) as f32,
+        (dlon0 * km_per_deg_lon) as f32,
         ((lat_at((y + 1) as f64) - site_lat) * km_per_deg_lat) as f32,
-        ((lon1 - site_lon) * km_per_deg_lon) as f32,
+        (dlon1 * km_per_deg_lon) as f32,
         ((lat_at(y as f64) - site_lat) * km_per_deg_lat) as f32,
     ]
 }

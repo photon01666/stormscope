@@ -190,12 +190,37 @@ fn extract_shell(
                                     pa[1] + (pb[1] - pa[1]) * t,
                                     pa[2] + (pb[2] - pa[2]) * t,
                                 ],
-                                normal: [0.0, 0.0, 1.0],
+                                normal: [0.0, 0.0, 0.0],
                                 color,
                                 value: threshold,
                             });
                             idx
                         })
+                    };
+
+                    // Orient every emitted triangle consistently from inside
+                    // (>= threshold) toward outside (< threshold) so adjacent
+                    // tetrahedra of opposite chirality never cancel in
+                    // accumulate_normals.
+                    let c_in = corners[tet[inside[0]]];
+                    let c_out = corners[tet[outside[0]]];
+                    let p_in = node_pos(c_in.0, c_in.1, c_in.2);
+                    let p_out = node_pos(c_out.0, c_out.1, c_out.2);
+                    let out_dir = [p_out[0] - p_in[0], p_out[1] - p_in[1], p_out[2] - p_in[2]];
+                    let emit_oriented = |mesh: &mut IsoMesh, v0: u32, v1: u32, v2: u32| {
+                        let p0 = mesh.vertices[v0 as usize].pos_km;
+                        let p1 = mesh.vertices[v1 as usize].pos_km;
+                        let p2 = mesh.vertices[v2 as usize].pos_km;
+                        let n = cross(
+                            [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]],
+                            [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]],
+                        );
+                        let d = n[0] * out_dir[0] + n[1] * out_dir[1] + n[2] * out_dir[2];
+                        if d < 0.0 {
+                            mesh.indices.extend_from_slice(&[v0, v2, v1]);
+                        } else {
+                            mesh.indices.extend_from_slice(&[v0, v1, v2]);
+                        }
                     };
 
                     // Emit the cut polygon: one triangle for a 1/3 case, a
@@ -208,7 +233,7 @@ fn extract_shell(
                         };
                         let s = if n_in == 1 { outside[2] } else { inside[2] };
                         let (v0, v1, v2) = (vertex_on(p, q), vertex_on(p, r), vertex_on(p, s));
-                        mesh.indices.extend_from_slice(&[v0, v1, v2]);
+                        emit_oriented(mesh, v0, v1, v2);
                         tris += 1;
                     } else {
                         let (i0, i1) = (inside[0], inside[1]);
@@ -217,8 +242,8 @@ fn extract_shell(
                         let (e10, e11) = (vertex_on(i1, o0), vertex_on(i1, o1));
                         // Quad (e00, e01, e11, e10) in two triangles sharing
                         // the diagonal e01–e10.
-                        mesh.indices
-                            .extend_from_slice(&[e00, e01, e10, e01, e11, e10]);
+                        emit_oriented(mesh, e00, e01, e10);
+                        emit_oriented(mesh, e01, e11, e10);
                         tris += 2;
                     }
                     if tris > MAX_SHELL_TRIS {

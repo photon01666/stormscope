@@ -13,6 +13,14 @@ pub fn hrrr_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) {
 
     let target = radar_core::sites::site(&app.state.site_id).map(|s| (s.latitude, s.longitude));
     if let Some((lat, lon)) = target {
+        if app
+            .state
+            .hrrr_requested
+            .is_some_and(|prev| prev != (lat, lon))
+        {
+            app.state.hrrr_error = None;
+            app.state.hrrr = None;
+        }
         let loaded_matches =
             app.state.hrrr.as_ref().is_some_and(|s| {
                 (s.latitude - lat).abs() < 0.001 && (s.longitude - lon).abs() < 0.001
@@ -35,7 +43,7 @@ pub fn hrrr_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) {
     let mut open = app.state.hrrr_open;
     let mut refresh = false;
     let mut window = egui::Window::new("HRRR forecast")
-        .id(egui::Id::new("stormscope.hrrr"))
+        .id(app.window_id("stormscope.hrrr"))
         .default_pos(super::centered_popup_pos(ctx, size))
         .max_width((screen.x - 16.0).max(200.0))
         .min_size(egui::vec2(560.0 * scale, 320.0 * scale));
@@ -106,6 +114,7 @@ pub fn hrrr_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) {
                 ui,
                 app,
                 &series,
+                idx,
                 egui::vec2(ui.available_width().max(380.0), 300.0 * scale),
             );
             ui.add_space(4.0);
@@ -192,6 +201,7 @@ fn time_height(
     ui: &mut egui::Ui,
     app: &StormApp,
     series: &radar_data::SoundingSeries,
+    selected_idx: usize,
     size: egui::Vec2,
 ) {
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
@@ -209,28 +219,20 @@ fn time_height(
         let lp = (pressure.ln() - pmin.ln()) / (pmax.ln() - pmin.ln());
         top + lp as f32 * (bottom - top)
     };
-    // Pressure grid labels.
-    for &pr in &[1000.0, 850.0, 700.0, 500.0, 300.0, 200.0, 100.0] {
-        let y = py(pr).clamp(top + 6.0, bottom - 6.0);
-        p.line_segment(
-            [egui::pos2(left, y), egui::pos2(right, y)],
-            egui::Stroke::new(0.5, egui::Color32::from_gray(35)),
-        );
-        p.text(
-            egui::pos2(rect.left() + 2.0, y),
-            egui::Align2::LEFT_CENTER,
-            format!("{pr:.0}"),
-            egui::FontId::monospace(9.0),
-            egui::Color32::from_gray(120),
-        );
-    }
     for (i, profile) in series.profiles.iter().enumerate() {
         let x0 = left + i as f32 * dx;
         let x1 = x0 + dx.max(1.0);
         for pair in profile.levels.windows(2) {
             let (a, b) = (&pair[0], &pair[1]);
-            let y0 = py(a.pressure_hpa);
-            let y1 = py(b.pressure_hpa);
+            if !a.pressure_hpa.is_finite()
+                || !b.pressure_hpa.is_finite()
+                || a.pressure_hpa <= 0.0
+                || b.pressure_hpa <= 0.0
+            {
+                continue;
+            }
+            let y0 = py(a.pressure_hpa).clamp(top, bottom);
+            let y1 = py(b.pressure_hpa).clamp(top, bottom);
             if (y1 - y0).abs() < 0.5 {
                 continue;
             }
@@ -239,6 +241,9 @@ fn time_height(
                 1 => a.rh_pct as f32,
                 _ => a.wind_speed_ms as f32,
             };
+            if !value.is_finite() {
+                continue;
+            }
             let color = time_height_color(app.state.hrrr_field, value);
             p.rect_filled(
                 egui::Rect::from_min_max(egui::pos2(x0, y0.min(y1)), egui::pos2(x1, y0.max(y1))),
@@ -256,7 +261,25 @@ fn time_height(
             );
         }
     }
-    let sel = rect.left() + 42.0 + (app.state.hrrr_hour as f32 + 0.5) * dx;
+    // Draw pressure gridlines and labels above the heatmap so they remain readable.
+    for &pr in &[1000.0, 850.0, 700.0, 500.0, 300.0, 200.0, 100.0] {
+        let y = py(pr).clamp(top + 6.0, bottom - 6.0);
+        p.line_segment(
+            [egui::pos2(left, y), egui::pos2(right, y)],
+            egui::Stroke::new(
+                0.5,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 45),
+            ),
+        );
+        p.text(
+            egui::pos2(rect.left() + 2.0, y),
+            egui::Align2::LEFT_CENTER,
+            format!("{pr:.0}"),
+            egui::FontId::monospace(9.0),
+            egui::Color32::from_gray(140),
+        );
+    }
+    let sel = left + (selected_idx.min(n - 1) as f32 + 0.5) * dx;
     p.line_segment(
         [egui::pos2(sel, top), egui::pos2(sel, bottom)],
         egui::Stroke::new(1.5, egui::Color32::WHITE),

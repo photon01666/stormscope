@@ -354,7 +354,7 @@ fn is_report_line(line: &str) -> bool {
         && b[2].is_ascii_digit()
         && b[3].is_ascii_digit()
         && b[4] == b' '
-        && (line[5..7].eq_ignore_ascii_case("AM") || line[5..7].eq_ignore_ascii_case("PM"))
+        && (b[5..7].eq_ignore_ascii_case(b"AM") || b[5..7].eq_ignore_ascii_case(b"PM"))
 }
 
 /// Report line: time, event, city, lat/lon — fixed columns as printed.
@@ -416,14 +416,14 @@ fn coord(tok: &str, is_lat: bool) -> Option<f64> {
     }
     let val: f64 = tok[..tok.len() - 1].parse().ok()?;
     let bound = if is_lat { 90.0 } else { 180.0 };
-    if val > bound {
+    if !val.is_finite() || !(0.0..=bound).contains(&val) {
         return None;
     }
-    Some(match hemi.to_ascii_uppercase() {
-        'S' | 'W' => -val,
-        'N' | 'E' => val,
-        _ => return None,
-    })
+    match (is_lat, hemi.to_ascii_uppercase()) {
+        (true, 'N') | (false, 'E') => Some(val),
+        (true, 'S') | (false, 'W') => Some(-val),
+        _ => None,
+    }
 }
 
 /// Drop the WMO/AWIPS header (leading `000`, `NWUS53 KUNR ...`, `LSRUNR`,

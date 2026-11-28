@@ -46,7 +46,7 @@ pub fn list_cached_volumes_in(root: &std::path::Path, site: &str) -> Vec<CachedV
 /// volume names are accepted.
 fn parse_cached_name(site: &str, name: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     let rest = name.strip_prefix(site)?;
-    if rest.len() < 16 || !name.ends_with(".gz") {
+    if rest.len() < 16 || !rest.is_ascii() || !name.ends_with(".gz") {
         return None;
     }
     if rest.as_bytes().get(8) != Some(&b'_') {
@@ -72,11 +72,12 @@ impl DiskCache {
         // (an unset HOME would otherwise drop the cache next to the exe).
         #[cfg(windows)]
         {
-            if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+            if let Some(base) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
                 return PathBuf::from(base).join("stormscope");
             }
         }
         std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| {
                 PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".cache")
@@ -145,17 +146,25 @@ impl DiskCache {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent dir")
         })?;
         std::fs::create_dir_all(dir)?;
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = dir.join(format!(
-            ".{}.{}.tmp",
+            ".{}.{}.{}.tmp",
             path.file_name().and_then(|n| n.to_str()).unwrap_or("cache"),
-            std::process::id()
+            std::process::id(),
+            seq,
         ));
-        {
+        let write_res = (|| -> std::io::Result<()> {
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(bytes)?;
             f.sync_all()?;
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
-        std::fs::rename(&tmp, &path)?;
         Ok(path)
     }
 
@@ -172,8 +181,11 @@ impl DiskCache {
     /// for radar volumes, `tiles` for the basemap. Zero if the section doesn't
     /// exist yet.
     pub fn section_bytes(&self, section: &str) -> std::io::Result<u64> {
+        let dir = self.path_for(section).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad cache section")
+        })?;
         Ok(self
-            .files_under(&self.root.join(section))?
+            .files_under(&dir)?
             .into_iter()
             .map(|(_, size, _)| size)
             .sum())
@@ -184,7 +196,9 @@ impl DiskCache {
     /// directory itself. Returns the number of bytes freed. Best-effort: files
     /// that vanish mid-walk (raced with a concurrent write) are ignored.
     pub fn clear_section(&self, section: &str) -> std::io::Result<u64> {
-        let dir = self.root.join(section);
+        let dir = self.path_for(section).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad cache section")
+        })?;
         let freed = self.clear_under(&dir)?;
         // Drop the (now empty) section dir too, so `l2/`/`tiles/` don't linger.
         let _ = std::fs::remove_dir(&dir);

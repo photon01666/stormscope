@@ -356,6 +356,13 @@ fn collect_videos(value: &Value, channel: &str, out: &mut Vec<YouTubeVideo>) {
     }
 }
 
+fn published_from_age(age_secs: u64) -> Option<DateTime<Utc>> {
+    const MAX_AGE_SECS: u64 = 100 * 365 * 86_400;
+    let clamped = age_secs.min(MAX_AGE_SECS) as i64;
+    let delta = Duration::try_seconds(clamped)?;
+    Utc::now().checked_sub_signed(delta)
+}
+
 fn parse_lockup(value: &Value, channel: &str) -> Option<YouTubeVideo> {
     if value.get("contentType")?.as_str()? != "LOCKUP_CONTENT_TYPE_VIDEO" {
         return None;
@@ -367,13 +374,17 @@ fn parse_lockup(value: &Value, channel: &str) -> Option<YouTubeVideo> {
     if id.is_empty() || title.is_empty() {
         return None;
     }
-    let age = find_age_text(value)?;
+    let age = value
+        .pointer("/metadata/lockupMetadataViewModel/metadata/contentMetadataViewModel/metadataRows")
+        .and_then(find_age_text)
+        .or_else(|| find_age_text(value))?;
     let age_secs = relative_age_secs(age)?;
+    let published = published_from_age(age_secs)?;
     Some(YouTubeVideo {
         id: id.to_string(),
         title: title.to_string(),
         channel: channel.to_string(),
-        published: Utc::now() - Duration::seconds(age_secs.min(i64::MAX as u64) as i64),
+        published,
         thumbnail: None,
     })
 }
@@ -396,11 +407,12 @@ fn parse_video_renderer(value: &Value, channel: &str) -> Option<YouTubeVideo> {
         .and_then(Value::as_str)
         .or_else(|| find_age_text(value))?;
     let age_secs = relative_age_secs(age)?;
+    let published = published_from_age(age_secs)?;
     Some(YouTubeVideo {
         id: id.to_string(),
         title,
         channel: channel.to_string(),
-        published: Utc::now() - Duration::seconds(age_secs.min(i64::MAX as u64) as i64),
+        published,
         thumbnail: None,
     })
 }
@@ -426,32 +438,31 @@ fn find_age_text(value: &Value) -> Option<&str> {
 /// anything that is not a relative age.
 pub fn relative_age_secs(text: &str) -> Option<u64> {
     let lower = text.to_ascii_lowercase();
-    // YouTube relative labels always end in "ago" (sometimes prefixed with
-    // "Streamed" / "Premiered"). Requiring that also stops view counts such as
-    // "1.2M" from being mistaken for a duration.
-    if !lower.contains("ago") {
-        return None;
-    }
     let bytes = lower.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if !bytes[i].is_ascii_digit() {
-            i += 1;
+    // Match the `<number> <unit>` immediately preceding a whole-word "ago" so
+    // preceding view counts ("1.2M views • 3 days ago") or video durations are
+    // not mistaken for the upload age.
+    let mut search_from = 0;
+    while let Some(rel) = lower[search_from..].find("ago") {
+        let ago_start = search_from + rel;
+        let ago_end = ago_start + 3;
+        search_from = ago_end;
+
+        let prev_is_alpha = ago_start > 0 && bytes[ago_start - 1].is_ascii_alphabetic();
+        let next_is_alpha = ago_end < bytes.len() && bytes[ago_end].is_ascii_alphabetic();
+        if prev_is_alpha || next_is_alpha {
             continue;
         }
-        let start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
+
+        let mut i = ago_start;
+        while i > 0 && (bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'-') {
+            i -= 1;
         }
-        let number = lower[start..i].parse::<u64>().ok()?;
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'-') {
-            i += 1;
+        let unit_end = i;
+        while i > 0 && bytes[i - 1].is_ascii_alphabetic() {
+            i -= 1;
         }
-        let unit_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-            i += 1;
-        }
-        let unit = &lower[unit_start..i];
+        let unit = &lower[i..unit_end];
         let seconds = match unit {
             "s" | "sec" | "secs" | "second" | "seconds" => 1,
             "m" | "min" | "mins" | "minute" | "minutes" => 60,
@@ -462,7 +473,23 @@ pub fn relative_age_secs(text: &str) -> Option<u64> {
             "y" | "yr" | "yrs" | "year" | "years" => 31_536_000,
             _ => continue,
         };
-        return number.checked_mul(seconds);
+
+        while i > 0 && (bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'-') {
+            i -= 1;
+        }
+        let num_end = i;
+        while i > 0 && bytes[i - 1].is_ascii_digit() {
+            i -= 1;
+        }
+        if i == num_end {
+            continue;
+        }
+        let Ok(number) = lower[i..num_end].parse::<u64>() else {
+            continue;
+        };
+        if let Some(total) = number.checked_mul(seconds) {
+            return Some(total);
+        }
     }
     None
 }

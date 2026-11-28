@@ -64,6 +64,7 @@ pub fn mercator_x(lon: f64) -> f64 {
 }
 
 pub fn mercator_y(lat: f64) -> f64 {
+    let lat = lat.clamp(-85.051_128_78, 85.051_128_78);
     6_378_137.0
         * (std::f64::consts::PI / 4.0 + lat.to_radians() / 2.0)
             .tan()
@@ -94,7 +95,9 @@ pub fn wms_url(layer: GoesLayer, west_satellite: bool, width: u32, bbox: [f64; 4
     let x1 = mercator_x(east);
     let y0 = mercator_y(south);
     let y1 = mercator_y(north);
-    let height = ((f64::from(width) * (y1 - y0) / (x1 - x0)).round() as u32).max(2);
+    let dx = (x1 - x0).abs().max(1.0);
+    let dy = (y1 - y0).abs();
+    let height = ((f64::from(width) * dy / dx).round() as u32).clamp(2, 4096);
     if layer == GoesLayer::WaterVapor {
         let sector = if west_satellite { "west_wv" } else { "east_wv" };
         let wms_layer = if west_satellite {

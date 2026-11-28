@@ -187,23 +187,28 @@ pub fn pump(ctx: &egui::Context, state: &mut AppState) {
     let mut events: Vec<egui::Event> = Vec::new();
 
     if new_text != prev {
-        // Longest common prefix and suffix: everything in between is what the
-        // IME changed — an insertion, a deletion, or a replacement.
-        let p = prev
-            .bytes()
-            .zip(new_text.bytes())
+        // Diff on Unicode scalar values (`char`), not raw UTF-8 bytes, so
+        // multi-byte characters (e.g. `°F`, emoji, accents) never panic on
+        // mid-char slices and delete the exact number of characters.
+        let prev_chars: Vec<char> = prev.chars().collect();
+        let new_chars: Vec<char> = new_text.chars().collect();
+        let p = prev_chars
+            .iter()
+            .zip(new_chars.iter())
             .take_while(|(a, b)| a == b)
             .count();
-        let max_s = prev.len().min(new_text.len()).saturating_sub(p);
-        let s = prev
-            .bytes()
+        let max_s = prev_chars.len().min(new_chars.len()).saturating_sub(p);
+        let s = prev_chars
+            .iter()
             .rev()
-            .zip(new_text.bytes().rev())
+            .zip(new_chars.iter().rev())
             .take_while(|(a, b)| a == b)
             .count()
             .min(max_s);
-        let deleted = prev.len().saturating_sub(p + s);
-        let inserted = &new_text[p..new_text.len().saturating_sub(s)];
+        let deleted = prev_chars.len().saturating_sub(p + s);
+        let inserted: String = new_chars[p..new_chars.len().saturating_sub(s)]
+            .iter()
+            .collect();
         for _ in 0..deleted {
             events.push(egui::Event::Key {
                 key: egui::Key::Backspace,
@@ -214,7 +219,7 @@ pub fn pump(ctx: &egui::Context, state: &mut AppState) {
             });
         }
         if !inserted.is_empty() {
-            events.push(egui::Event::Text(inserted.to_string()));
+            events.push(egui::Event::Text(inserted));
         }
         state.ime_last_text = Some(new_text);
     } else if state.text_focus && state.text_focus_text != prev {

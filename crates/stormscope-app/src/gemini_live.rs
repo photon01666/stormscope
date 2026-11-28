@@ -353,10 +353,18 @@ async fn run(
     if model.contains("extended-thinking") {
         setup["setup"]["generationConfig"]["thinkingConfig"] = json!({ "thinkingLevel": "high" });
     }
-    socket
-        .send(Message::Text(setup.to_string().into()))
-        .await
-        .map_err(|error| format!("Could not configure Gemini Live: {error}"))?;
+    let send_setup = tokio::time::timeout(
+        Duration::from_secs(15),
+        socket.send(Message::Text(setup.to_string().into())),
+    );
+    tokio::select! {
+        _ = wait_stop(stop) => return Ok(()),
+        result = send_setup => match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(format!("Could not configure Gemini Live: {error}")),
+            Err(_) => return Err("Timed out configuring Gemini Live.".into()),
+        }
+    }
 
     // Wait for the server's setup acknowledgement before streaming audio.
     let setup_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -455,6 +463,9 @@ async fn run(
                                             args,
                                         });
                                         let result = wait_for_tool_response(&cmd_rx, stop, &id);
+                                        if stop.load(Ordering::Relaxed) {
+                                            break;
+                                        }
                                         let response = json!({
                                             "toolResponse": {
                                                 "functionResponses": [
@@ -468,11 +479,21 @@ async fn run(
                                                 ]
                                             }
                                         });
-                                        if let Err(error) = socket
-                                            .send(Message::Text(response.to_string().into()))
-                                            .await
-                                        {
-                                            return Err(format!("Could not send tool response: {error}"));
+                                        let send_resp = tokio::time::timeout(
+                                            Duration::from_secs(15),
+                                            socket.send(Message::Text(response.to_string().into())),
+                                        );
+                                        tokio::select! {
+                                            _ = wait_stop(stop) => break,
+                                            res = send_resp => match res {
+                                                Ok(Ok(())) => {}
+                                                Ok(Err(error)) => {
+                                                    return Err(format!("Could not send tool response: {error}"));
+                                                }
+                                                Err(_) => {
+                                                    return Err("Timed out sending tool response.".into());
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -496,15 +517,28 @@ async fn run(
                             }
                         }
                     });
-                    if let Err(error) = socket.send(Message::Text(message.to_string().into())).await {
-                        return Err(format!("Could not send microphone audio: {error}"));
+                    let send_audio = tokio::time::timeout(
+                        Duration::from_secs(15),
+                        socket.send(Message::Text(message.to_string().into())),
+                    );
+                    tokio::select! {
+                        _ = wait_stop(stop) => break,
+                        res = send_audio => match res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => {
+                                return Err(format!("Could not send microphone audio: {error}"));
+                            }
+                            Err(_) => {
+                                return Err("Timed out sending microphone audio.".into());
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    let _ = socket.close(None).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), socket.close(None)).await;
     Ok(())
 }
 
@@ -583,6 +617,27 @@ fn handle_server_message(text: &str, tx: &Sender<LiveEvent>) {
     }
 }
 
+/// Serialize one-shot Gemini alerts across both the in-app queue and
+/// background `StormWatchService` calls so alerts never overlap.
+fn alert_mutex() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+/// Synchronously speak one alert via Gemini Live on the dedicated alert
+/// speaker lane. Returns `Err` if Gemini or the speaker failed (so callers
+/// like `StormWatchService` can fall back to system TTS).
+pub fn speak_alert_blocking(config: LiveConfig, text: String) -> Result<(), String> {
+    let _guard = alert_mutex()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("Gemini alert runtime failed: {error}"))?;
+    rt.block_on(run_announcement(config, &text))
+}
+
 /// One-shot Gemini Live announcement, serialized so alerts never overlap.
 pub fn speak_alert(config: LiveConfig, text: String) {
     static QUEUE: std::sync::OnceLock<Sender<(LiveConfig, String)>> = std::sync::OnceLock::new();
@@ -592,20 +647,10 @@ pub fn speak_alert(config: LiveConfig, text: String) {
             .name("gemini-alert".into())
             .spawn(move || {
                 for (config, text) in rx {
-                    let rt = match tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    {
-                        Ok(rt) => rt,
-                        Err(error) => {
-                            log::warn!("Gemini alert runtime failed: {error}");
-                            crate::voice::announce(text);
-                            continue;
-                        }
-                    };
-                    if let Err(error) = rt.block_on(run_announcement(config, &text)) {
+                    if let Err(error) = speak_alert_blocking(config, text.clone()) {
                         log::warn!("Gemini alert speech failed: {error}");
-                        // Keep the alert audible if the Live call fails.
+                        // Fall back directly to Android TTS (never back into
+                        // `voice::announce`, which would recurse into Gemini).
                         crate::android_tts::speak(&text);
                     }
                 }
@@ -616,12 +661,22 @@ pub fn speak_alert(config: LiveConfig, text: String) {
     let _ = tx.send((config, text));
 }
 
+/// Ensures the dedicated alert AudioTrack is always released, even on error.
+struct AlertAudioGuard;
+
+impl Drop for AlertAudioGuard {
+    fn drop(&mut self) {
+        crate::android_live_audio::stop_alert_playback();
+    }
+}
+
 async fn run_announcement(config: LiveConfig, text: &str) -> Result<(), String> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    crate::android_live_audio::start_playback();
+    crate::android_live_audio::start_alert_playback();
+    let _audio_guard = AlertAudioGuard;
     let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let state = crate::android_live_audio::state();
+        let state = crate::android_live_audio::alert_state();
         if state == "ready" {
             break;
         }
@@ -675,10 +730,13 @@ async fn run_announcement(config: LiveConfig, text: &str) -> Result<(), String> 
     if model.contains("extended-thinking") {
         setup["setup"]["generationConfig"]["thinkingConfig"] = json!({ "thinkingLevel": "high" });
     }
-    socket
-        .send(Message::Text(setup.to_string().into()))
-        .await
-        .map_err(|error| format!("Could not configure the alert voice: {error}"))?;
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        socket.send(Message::Text(setup.to_string().into())),
+    )
+    .await
+    .map_err(|_| "Timed out configuring the alert voice.".to_string())?
+    .map_err(|error| format!("Could not configure the alert voice: {error}"))?;
 
     let ack_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
@@ -717,10 +775,13 @@ async fn run_announcement(config: LiveConfig, text: &str) -> Result<(), String> 
             "turnComplete": true
         }
     });
-    socket
-        .send(Message::Text(turn.to_string().into()))
-        .await
-        .map_err(|error| format!("Could not send the alert text: {error}"))?;
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        socket.send(Message::Text(turn.to_string().into())),
+    )
+    .await
+    .map_err(|_| "Timed out sending the alert text.".to_string())?
+    .map_err(|error| format!("Could not send the alert text: {error}"))?;
 
     let mut audio_bytes: u64 = 0;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
@@ -762,7 +823,7 @@ async fn run_announcement(config: LiveConfig, text: &str) -> Result<(), String> 
                 };
                 if !pcm.is_empty() {
                     audio_bytes += pcm.len() as u64;
-                    crate::android_live_audio::play(&pcm);
+                    crate::android_live_audio::play_alert(&pcm);
                 }
             }
         }
@@ -775,12 +836,15 @@ async fn run_announcement(config: LiveConfig, text: &str) -> Result<(), String> 
         }
     }
 
+    if audio_bytes == 0 {
+        return Err("Gemini Live returned no audio for the alert.".into());
+    }
+
     // 24 kHz mono PCM16; let the queued audio finish before releasing the
     // speaker. A small tail covers the sink latency.
     let seconds = audio_bytes as f64 / (24_000.0 * 2.0);
     tokio::time::sleep(Duration::from_secs_f64(seconds + 0.35)).await;
-    let _ = socket.close(None).await;
-    crate::android_live_audio::stop();
+    let _ = tokio::time::timeout(Duration::from_secs(3), socket.close(None)).await;
     Ok(())
 }
 
@@ -789,8 +853,9 @@ fn wait_for_tool_response(
     stop: &AtomicBool,
     id: &str,
 ) -> Option<Value> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) || std::time::Instant::now() >= deadline {
             return None;
         }
         match cmd_rx.recv_timeout(Duration::from_millis(100)) {
@@ -829,7 +894,7 @@ fn friendly_connection_error(error: String) -> String {
         || error.contains("ResetWithoutClosingHandshake")
         || error.contains("peer closed connection")
     {
-        "Gemini closed the connection during setup. Check the API key and model in          Settings → AI meteorologist → Gemini Live."
+        "Gemini closed the connection during setup. Check the API key and model in Settings → AI meteorologist → Gemini Live."
             .into()
     } else {
         format!("Gemini Live connection failed: {error}")

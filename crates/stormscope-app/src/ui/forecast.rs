@@ -87,15 +87,10 @@ pub fn forecast_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect
         ctx.data_mut(|data| data.insert_temp(window_first_id, true));
         app.state.forecast_videos_tab = false;
     }
-    // Keep this pending until the Details header is actually drawn; while
-    // current conditions are still loading the old persisted open state must
-    // not get a chance to show.
-    let details_first = ctx
-        .data(|data| data.get_temp::<u8>(details_first_id))
-        .is_none();
-    if details_first {
-        ctx.data_mut(|data| data.insert_temp(details_first_id, 1u8));
-    }
+    // Keep this pending until the Details header is actually drawn (when it
+    // writes `2u8`); while current conditions are still loading the old
+    // persisted open state must not get a chance to show.
+    let details_first = ctx.data(|data| data.get_temp::<u8>(details_first_id)) != Some(2u8);
     // Refetch when the station changed, when the point was repicked, or when
     // what is on screen has aged past the cadence — and keep a slow repaint
     // coming so that timer can fire while nothing else animates.
@@ -127,7 +122,7 @@ pub fn forecast_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect
     let site_id = app.state.site_id.clone();
     let mut open = app.state.forecast_open;
     let mut refetch = false;
-    let mut pick_from_map = false;
+    let mut toggle_pick = false;
     let mut clear_point = false;
 
     let mut window = egui::Window::new("NWS forecast")
@@ -206,7 +201,7 @@ pub fn forecast_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect
                 .on_hover_text("Then click anywhere on the map to forecast that spot")
                 .clicked()
             {
-                pick_from_map = !picking;
+                toggle_pick = true;
             }
             if let Some((lat, lon)) = app.state.forecast_point {
                 let source = if app.state.forecast_point_gps {
@@ -389,13 +384,18 @@ pub fn forecast_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect
         super::fill_popup_height(ui);
     });
 
-    if pick_from_map {
-        // Arm the pick and get out of the way: on a phone the window fills
-        // the map, and even on desktop the target is easier to hit with the
-        // map exposed. The map click reopens it and requests that point.
-        app.state.forecast_pick_mode = true;
-        app.state.forecast_reopen_after_pick = true;
-        open = false;
+    if toggle_pick {
+        if app.state.forecast_pick_mode {
+            app.state.forecast_pick_mode = false;
+            app.state.forecast_reopen_after_pick = false;
+        } else {
+            // Arm the pick and get out of the way: on a phone the window fills
+            // the map, and even on desktop the target is easier to hit with the
+            // map exposed. The map click reopens it and requests that point.
+            app.state.forecast_pick_mode = true;
+            app.state.forecast_reopen_after_pick = true;
+            open = false;
+        }
     }
     if close_requested {
         open = false;
@@ -518,14 +518,14 @@ fn weather_icon_kind(short: &str, is_daytime: bool) -> WeatherIcon {
         }
     } else if s.contains("fog") || s.contains("haze") || s.contains("smoke") || s.contains("mist") {
         WeatherIcon::Fog
-    } else if s.contains("mostly cloudy") || s.contains("overcast") || s.contains("cloudy") {
-        WeatherIcon::Cloudy
     } else if s.contains("partly cloudy") || s.contains("partly sunny") {
         if is_daytime {
             WeatherIcon::PartlyDay
         } else {
             WeatherIcon::PartlyNight
         }
+    } else if s.contains("mostly cloudy") || s.contains("overcast") || s.contains("cloudy") {
+        WeatherIcon::Cloudy
     } else if s.contains("mostly clear") || s.contains("mostly sunny") {
         if is_daytime {
             WeatherIcon::MostlyDay
@@ -664,23 +664,29 @@ pub(super) fn draw_weather_icon(
             draw_cloud(painter, rect, drift, CLOUD);
             if kind == WeatherIcon::Thunder {
                 let flick = 0.4 + 0.6 * ((t * 6.0).sin() * 0.5 + 0.5);
-                let bolt = [
-                    c + egui::vec2(-1.0 * k, 4.0 * k),
-                    c + egui::vec2(2.5 * k, 4.0 * k),
-                    c + egui::vec2(0.0, 9.5 * k),
-                    c + egui::vec2(3.0 * k, 9.5 * k),
-                    c + egui::vec2(-2.5 * k, 16.0 * k),
-                    c + egui::vec2(-0.5 * k, 10.5 * k),
-                    c + egui::vec2(-3.5 * k, 10.5 * k),
-                ];
+                let bolt_color = egui::Color32::from_rgba_unmultiplied(
+                    BOLT.r(),
+                    BOLT.g(),
+                    BOLT.b(),
+                    (255.0 * flick) as u8,
+                );
+                // Split the concave bolt into two convex parts along the C-F
+                // diagonal so `convex_polygon` does not fill across the notches.
+                let a = c + egui::vec2(-1.0 * k, 4.0 * k);
+                let b = c + egui::vec2(2.5 * k, 4.0 * k);
+                let p_c = c + egui::vec2(0.0, 9.5 * k);
+                let d = c + egui::vec2(3.0 * k, 9.5 * k);
+                let e = c + egui::vec2(-2.5 * k, 16.0 * k);
+                let f = c + egui::vec2(-0.5 * k, 10.5 * k);
+                let g = c + egui::vec2(-3.5 * k, 10.5 * k);
                 painter.add(egui::Shape::convex_polygon(
-                    bolt.to_vec(),
-                    egui::Color32::from_rgba_unmultiplied(
-                        BOLT.r(),
-                        BOLT.g(),
-                        BOLT.b(),
-                        (255.0 * flick) as u8,
-                    ),
+                    vec![a, b, p_c, f, g],
+                    bolt_color,
+                    egui::Stroke::NONE,
+                ));
+                painter.add(egui::Shape::convex_polygon(
+                    vec![p_c, d, e, f],
+                    bolt_color,
                     egui::Stroke::NONE,
                 ));
             }
@@ -733,12 +739,16 @@ pub(super) fn draw_weather_icon(
 }
 
 fn uv_word(uv: f32) -> &'static str {
-    match uv {
-        0.0..=2.0 => "Low",
-        3.0..=5.0 => "Moderate",
-        6.0..=7.0 => "High",
-        8.0..=10.0 => "Very high",
-        _ => "Extreme",
+    if uv < 3.0 {
+        "Low"
+    } else if uv < 6.0 {
+        "Moderate"
+    } else if uv < 8.0 {
+        "High"
+    } else if uv < 11.0 {
+        "Very high"
+    } else {
+        "Extreme"
     }
 }
 
@@ -906,11 +916,14 @@ fn current_conditions_ui(
     let uv_shown = uv_index.map(|uv| ui.animate_value_with_time(egui::Id::new("cc-uv"), uv, 0.6));
 
     let details_id = egui::Id::new("stormscope.forecast.conditions.details");
+    let details_state_id = ui.make_persistent_id(details_id);
     // The Details header is drawn below; load its persistent open state first
     // so the headline knows whether to append the compact summary this frame.
     let details_open = !details_first
         && egui::collapsing_header::CollapsingState::load_with_default_open(
-            &ctx, details_id, false,
+            &ctx,
+            details_state_id,
+            false,
         )
         .is_open();
 
@@ -1192,5 +1205,17 @@ mod tests {
             forecast_needs_refresh(None, true, true),
             "no stamp counts as stale"
         );
+    }
+
+    #[test]
+    fn uv_word_and_partly_cloudy_icon_have_no_gaps() {
+        assert_eq!(uv_word(2.5), "Low");
+        assert_eq!(uv_word(5.5), "Moderate");
+        assert_eq!(uv_word(7.5), "High");
+        assert_eq!(uv_word(10.5), "Very high");
+        assert_eq!(uv_word(11.0), "Extreme");
+        assert!(weather_icon_kind("Partly Cloudy", true) == WeatherIcon::PartlyDay);
+        assert!(weather_icon_kind("Partly Cloudy", false) == WeatherIcon::PartlyNight);
+        assert!(weather_icon_kind("Mostly Cloudy", true) == WeatherIcon::Cloudy);
     }
 }

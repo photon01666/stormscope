@@ -83,6 +83,25 @@ impl TerrainSource {
         let east = tile_lon(x0 + GRID_TILES as i64, z);
         let north = tile_lat(y0, z);
         let south = tile_lat(y0 + GRID_TILES as i64, z);
+        // Resample rows from Web Mercator tile-y spacing to uniform latitude
+        // spacing so `TerrainGrid::sample` (linear in lat) has no southward
+        // projection shift across the 5x5 tile span.
+        let mut uniform = vec![0.0f32; width * height];
+        for gy in 0..height {
+            let row_lat = north - (gy as f64 / (height - 1) as f64) * (north - south);
+            let (_, ty_f) = lonlat_to_tile(row_lat, lon, z);
+            let sy = (((ty_f - y0 as f64) / GRID_TILES as f64) * (height - 1) as f64)
+                .clamp(0.0, (height - 1) as f64);
+            let r0 = sy.floor() as usize;
+            let r1 = (r0 + 1).min(height - 1);
+            let fy = (sy - r0 as f64) as f32;
+            let dst = &mut uniform[gy * width..(gy + 1) * width];
+            let src0 = &elevations[r0 * width..(r0 + 1) * width];
+            let src1 = &elevations[r1 * width..(r1 + 1) * width];
+            for x in 0..width {
+                dst[x] = src0[x] * (1.0 - fy) + src1[x] * fy;
+            }
+        }
         Ok(TerrainGrid {
             north,
             south,
@@ -90,7 +109,7 @@ impl TerrainSource {
             east,
             width,
             height,
-            elevations,
+            elevations: uniform,
         })
     }
 }

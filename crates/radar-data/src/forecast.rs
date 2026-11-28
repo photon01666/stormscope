@@ -83,6 +83,8 @@ impl ForecastSource {
             .get(url)
             .send()
             .context("requesting Open-Meteo UV index")?
+            .error_for_status()
+            .context("Open-Meteo UV HTTP error")?
             .json()
             .context("parsing Open-Meteo UV index")?;
         Ok(resp
@@ -227,10 +229,7 @@ fn winter_points_from_json(
         .iter()
         .enumerate()
         .map(|(index, (lat, lon))| {
-            let current = entries
-                .get(index)
-                .or_else(|| entries.first())
-                .and_then(|value| value.get("current"));
+            let current = entries.get(index).and_then(|value| value.get("current"));
             WinterPointCheck {
                 lat: *lat,
                 lon: *lon,
@@ -415,13 +414,16 @@ pub fn hydrometeor_label(key: &str) -> String {
     }
 }
 
-/// Value in inches: NWS precip/depth is millimetres (`wmoUnit:mm`); anything
-/// else passes through untouched (it is already in the unit asked for).
+/// Value in inches: NWS precip/depth arrives as `wmoUnit:mm`, `wmoUnit:cm`,
+/// or `wmoUnit:m`; anything else passes through untouched (already inches).
 fn in_inches(value: f64, unit_code: &str) -> f64 {
-    if unit_code.contains("mm") {
-        value / 25.4
-    } else {
-        value
+    let unit = unit_code.rsplit(':').next().unwrap_or(unit_code);
+    match unit {
+        "mm" => value / 25.4,
+        "cm" => value / 2.54,
+        "m" => value / 0.0254,
+        _ if unit_code.contains("mm") => value / 25.4,
+        _ => value,
     }
 }
 
@@ -655,7 +657,33 @@ pub(crate) fn observation_from_json(
     let num = |key: &str| -> Option<f32> {
         p.and_then(|p| p.pointer(&format!("/{key}/value")))
             .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
             .map(|v| v as f32)
+    };
+    let unit_of = |key: &str| -> &str {
+        p.and_then(|p| p.pointer(&format!("/{key}/unitCode")))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+    };
+    let wind_kmh = |key: &str| -> Option<f32> {
+        let v = num(key)?;
+        let u = unit_of(key).rsplit(':').next().unwrap_or("");
+        Some(match u {
+            "m_s-1" => v * 3.6,
+            "kt" | "kn" => v * 1.852,
+            "mi_h-1" | "mph" => v * 1.609_344,
+            _ => v,
+        })
+    };
+    let precip_mm = |key: &str| -> Option<f32> {
+        let v = num(key)?;
+        let u = unit_of(key).rsplit(':').next().unwrap_or("");
+        Some(match u {
+            "m" => v * 1000.0,
+            "cm" => v * 10.0,
+            "in" | "inch" => v * 25.4,
+            _ => v,
+        })
     };
     Observation {
         station_id: station_id.to_string(),
@@ -675,22 +703,49 @@ pub(crate) fn observation_from_json(
             .map(|icon| !icon.contains("/night/")),
         temperature_c: num("temperature"),
         dewpoint_c: num("dewpoint"),
-        wind_speed_kmh: num("windSpeed"),
+        wind_speed_kmh: wind_kmh("windSpeed"),
         wind_direction_deg: num("windDirection"),
-        wind_gust_kmh: num("windGust"),
+        wind_gust_kmh: wind_kmh("windGust"),
         humidity_pct: num("relativeHumidity"),
         pressure_pa: num("barometricPressure"),
         sea_level_pressure_pa: num("seaLevelPressure"),
         visibility_m: num("visibility"),
-        precip_last_hour_mm: num("precipitationLastHour"),
-        precip_3h_mm: num("precipitationLast3Hours"),
-        precip_6h_mm: num("precipitationLast6Hours"),
+        precip_last_hour_mm: precip_mm("precipitationLastHour"),
+        precip_3h_mm: precip_mm("precipitationLast3Hours"),
+        precip_6h_mm: precip_mm("precipitationLast6Hours"),
         sky: sky_summary(p),
         cloud_cover_pct: cloud_cover(p),
         cloud_bases_ft: cloud_bases(p),
         heat_index_c: num("heatIndex"),
         wind_chill_c: num("windChill"),
     }
+}
+
+/// Parse one cloud layer's base height in feet. NWS sends `base` as a
+/// QuantitativeValue (`{"unitCode": "wmoUnit:m", "value": 1200}`), while
+/// legacy/synthetic fixtures may send a bare number in metres.
+fn cloud_base_ft(layer: &serde_json::Value) -> Option<f32> {
+    if let Some(val) = layer
+        .pointer("/base/value")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+    {
+        let unit = layer
+            .pointer("/base/unitCode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("wmoUnit:m");
+        let u = unit.rsplit(':').next().unwrap_or(unit);
+        return Some(match u {
+            "ft" | "ft_i" => val as f32,
+            "km" => val as f32 * 3_280.84,
+            _ => val as f32 * 3.280_84,
+        });
+    }
+    layer
+        .get("base")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .map(|m| m as f32 * 3.280_84)
 }
 
 /// NWS cloud-layer amount codes -> percent coverage.
@@ -720,13 +775,7 @@ fn cloud_cover(p: Option<&serde_json::Value>) -> Option<f32> {
 fn cloud_bases(p: Option<&serde_json::Value>) -> Vec<f32> {
     p.and_then(|p| p.pointer("/cloudLayers"))
         .and_then(|v| v.as_array())
-        .map(|layers| {
-            layers
-                .iter()
-                .filter_map(|l| l.get("base").and_then(|v| v.as_f64()))
-                .map(|m| m as f32 * 3.280_84)
-                .collect()
-        })
+        .map(|layers| layers.iter().filter_map(cloud_base_ft).collect())
         .unwrap_or_default()
 }
 
@@ -737,7 +786,7 @@ fn sky_summary(p: Option<&serde_json::Value>) -> String {
     else {
         return String::new();
     };
-    let mut best = 0.0f32;
+    let mut best: Option<f32> = None;
     let mut base_ft: Option<f32> = None;
     for layer in layers {
         let Some(amount) = layer.get("amount").and_then(|v| v.as_str()) else {
@@ -746,14 +795,14 @@ fn sky_summary(p: Option<&serde_json::Value>) -> String {
         let Some(pct) = cloud_amount_pct(amount) else {
             continue;
         };
-        if pct >= best {
-            best = pct;
-            base_ft = layer
-                .get("base")
-                .and_then(|v| v.as_f64())
-                .map(|m| m as f32 * 3.280_84);
+        if best.is_none_or(|b| pct >= b) {
+            best = Some(pct);
+            base_ft = cloud_base_ft(layer);
         }
     }
+    let Some(best) = best else {
+        return String::new();
+    };
     let word = match best as u32 {
         0 => "Clear",
         25 => "Few clouds",

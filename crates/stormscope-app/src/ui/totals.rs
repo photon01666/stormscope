@@ -35,11 +35,12 @@ pub fn totals_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) 
     if !app.state.totals_open {
         return;
     }
-    // The window fills the pane; the floating map-controls popup would sit
-    // on top of it (windows paint in call order) and hide the table.
-    app.state.map_controls_open = false;
-
     let fill = cfg!(target_os = "android");
+    if fill {
+        // On Android the window fills the pane; the floating map-controls popup
+        // would sit on top of it and hide the table.
+        app.state.map_controls_open = false;
+    }
     let scale = super::big_text_scale(app);
     let screen = ctx.content_rect().size();
     let size = super::popup_size(ctx, scale, 560.0, 500.0);
@@ -54,7 +55,7 @@ pub fn totals_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) 
     let site_id = app.state.site_id.clone();
 
     let mut window = egui::Window::new("Rain & snow totals")
-        .id(egui::Id::new("stormscope.totals"))
+        .id(app.window_id("stormscope.totals"))
         // Centered *by its top-left corner*, not by a pivot: egui's pivot
         // is for anchored areas, and with a center pivot every size change
         // also shifts the stored position — which fights the resize drag.
@@ -192,10 +193,18 @@ fn station_rows(ui: &mut egui::Ui, t: &StationTotals) {
 /// whether it is a frozen one (label carries snow/ice). This is what the
 /// map tag shows; the window has the table.
 fn headline(t: &StationTotals) -> Option<(f64, bool)> {
+    let is_frozen = |label: &str| {
+        let low = label.to_ascii_lowercase();
+        low.contains("snow") || low.contains("ice")
+    };
     t.buckets
         .iter()
-        .map(|(label, v)| (*v, label.contains("snow") || label.contains("ice")))
-        .chain(t.hourly_sums.iter().map(|(_, v)| (*v, false)))
+        .map(|(label, v)| (*v, is_frozen(label)))
+        .chain(
+            t.hourly_sums
+                .iter()
+                .map(|(label, v)| (*v, is_frozen(label))),
+        )
         .reduce(|a, b| if b.0 > a.0 { b } else { a })
 }
 

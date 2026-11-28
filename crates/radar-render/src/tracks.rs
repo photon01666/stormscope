@@ -126,8 +126,8 @@ fn build_grid(sweep: &Sweep, radar_lat: f64, radar_lon: f64) -> Option<Vec<f32>>
             let (lat, lon) = gate_latlon(radar_lat, radar_lon, az, elev, slant);
             let e_km = (lon - radar_lon) * m_per_deg_lon;
             let n_km = (lat - radar_lat) * m_per_deg_lat;
-            let cx = ((e_km + EXTENT_KM) / CELL_KM) as i64;
-            let cy = ((n_km + EXTENT_KM) / CELL_KM) as i64;
+            let cx = ((e_km + EXTENT_KM) / CELL_KM).floor() as i64;
+            let cy = ((n_km + EXTENT_KM) / CELL_KM).floor() as i64;
             if cx < 0 || cy < 0 || cx >= n as i64 || cy >= n as i64 {
                 continue;
             }
@@ -334,9 +334,6 @@ pub fn storm_histories(
         let time = pair[1].meta.volume_start;
         let mut used = vec![false; chains.len()];
         for track in tracks {
-            // A previous track may have created a new chain; keep the
-            // one-to-one matcher in step with it.
-            used.resize(chains.len(), false);
             let mut best: Option<(usize, f64)> = None;
             for (i, chain) in chains.iter().enumerate() {
                 if used[i] {
@@ -366,6 +363,9 @@ pub fn storm_histories(
                 chains.push(StormHistory {
                     points: vec![point],
                 });
+                // Mark the new chain used for this time step so another cell
+                // from the same scan cannot merge into it.
+                used.push(true);
             }
         }
     }
@@ -415,8 +415,17 @@ pub struct CellEta {
 /// (cell − point, km) and velocity `v` (km/min), `t* = −(r·v)/(v·v)`.
 /// Same km frame as the tracker's grid, so the numbers agree with it.
 pub fn eta_to_point(t: &StormTrack, lon: f64, lat: f64) -> Option<CellEta> {
+    if !lon.is_finite()
+        || !lat.is_finite()
+        || !t.lon.is_finite()
+        || !t.lat.is_finite()
+        || !t.vel_e.is_finite()
+        || !t.vel_n.is_finite()
+    {
+        return None;
+    }
     let speed = t.vel_e.hypot(t.vel_n); // km/min
-    if speed * 60.0 < MIN_SPEED_KMH {
+    if !(speed * 60.0 >= MIN_SPEED_KMH) {
         return None; // parked (compute_tracks filters these too)
     }
     let kx = 111.320 * lat.to_radians().cos();
@@ -425,11 +434,11 @@ pub fn eta_to_point(t: &StormTrack, lon: f64, lat: f64) -> Option<CellEta> {
     let ry = (t.lat - lat) * ky;
     let vv = t.vel_e * t.vel_e + t.vel_n * t.vel_n;
     let tmin = -(rx * t.vel_e + ry * t.vel_n) / vv;
-    if tmin < 0.0 || tmin > ETA_MAX_MIN {
+    if !(0.0..=ETA_MAX_MIN).contains(&tmin) {
         return None;
     }
     let miss = (rx + t.vel_e * tmin).hypot(ry + t.vel_n * tmin);
-    if miss > ETA_RADIUS_KM {
+    if !(miss <= ETA_RADIUS_KM) {
         return None;
     }
     Some(CellEta {

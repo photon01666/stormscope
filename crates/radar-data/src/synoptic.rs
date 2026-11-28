@@ -92,17 +92,28 @@ impl SynopticSource {
             width.max(1),
             height.max(1),
         );
-        let resp = self
-            .client
-            .get(&url)
-            .send()
-            .context("requesting synoptic stations")?;
+        let resp =
+            self.client.get(&url).send().map_err(|e| {
+                anyhow::anyhow!("requesting synoptic stations: {}", e.without_url())
+            })?;
         let status = resp.status();
-        let text = resp.text().context("reading synoptic response")?;
+        let text = resp
+            .text()
+            .map_err(|e| anyhow::anyhow!("reading synoptic response: {}", e.without_url()))?;
         if !status.is_success() {
             anyhow::bail!("synoptic HTTP {}: {}", status, text);
         }
         let v: Value = serde_json::from_str(&text).context("parsing synoptic response")?;
+        if let Some(code) = v.pointer("/SUMMARY/RESPONSE_CODE").and_then(|c| c.as_i64())
+            && code != 1
+            && code != 2
+        {
+            let msg = v
+                .pointer("/SUMMARY/RESPONSE_MESSAGE")
+                .and_then(|m| m.as_str())
+                .unwrap_or("unknown Synoptic API error");
+            anyhow::bail!("synoptic API error ({code}): {msg}");
+        }
         let stations = v
             .get("STATION")
             .and_then(|x| x.as_array())
@@ -151,6 +162,7 @@ fn has_numeric_obs(obs: &Value) -> bool {
 fn loose_f64(v: &Value) -> Option<f64> {
     v.as_f64()
         .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        .filter(|x| x.is_finite())
 }
 
 fn parse_station(d: &Value, global_units: &Value) -> SynopticStation {
@@ -176,7 +188,11 @@ fn parse_station(d: &Value, global_units: &Value) -> SynopticStation {
         _ => None,
     };
     // Merge the top-level units with any station-level entries (station wins).
-    let mut units = global_units.clone();
+    let mut units = if global_units.is_object() {
+        global_units.clone()
+    } else {
+        Value::Object(serde_json::Map::new())
+    };
     if let (Some(dst), Some(src)) = (
         units.as_object_mut(),
         d.get("UNITS").and_then(|u| u.as_object()),

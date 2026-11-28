@@ -60,7 +60,7 @@ pub fn qc_reflectivity_sweep(
         total: data.len(),
         ..QcStats::default()
     };
-    if !cfg.active() {
+    if !cfg.active() && terrain.is_none() {
         return (sweep.clone(), stats);
     }
     let dr_km = f64::from(md.gate_size_m) / 1000.0;
@@ -76,7 +76,9 @@ pub fn qc_reflectivity_sweep(
         let mut attenuation = 0.0;
         for gate in 0..md.gate_count {
             let idx = ray * md.gate_count + gate;
-            let dn = md.data[idx];
+            let Some(&dn) = md.data.get(idx) else {
+                continue;
+            };
             if dn == 0 {
                 continue;
             }
@@ -86,8 +88,7 @@ pub fn qc_reflectivity_sweep(
 
             if let Some(t) = terrain {
                 let range_km = range_m / 1000.0;
-                let (lat, lon) =
-                    latlon(t.site_lat, t.site_lon, range_km, f64::from(az.to_degrees()));
+                let (lat, lon) = latlon(t.site_lat, t.site_lon, range_km, f64::from(az));
                 if let Some(ground) = t.grid.sample(lat, lon) {
                     let beam = t.site_elev_m
                         + f64::from(beam_height_km(range_km as f32, sweep.elevation_deg)) * 1000.0;
@@ -99,18 +100,16 @@ pub fn qc_reflectivity_sweep(
                 }
             }
 
-            if cfg.clutter_filter {
-                if let (Some((_, s)), Some(r)) = (cc, cc_ray) {
-                    let Some(ccv) = sample_at_range(s, r, range_m) else {
-                        continue;
-                    };
-                    // Low CC in weak echo is the classic ground-clutter /
-                    // biological signature. Do not mask strong hail/debris.
-                    if ccv < 0.80 && z < 35.0 {
-                        data[idx] = 0;
-                        stats.clutter_masked += 1;
-                        continue;
-                    }
+            if cfg.clutter_filter
+                && let (Some((_, s)), Some(r)) = (cc, cc_ray)
+                && let Some(ccv) = sample_at_range(s, r, range_m)
+            {
+                // Low CC in weak echo is the classic ground-clutter /
+                // biological signature. Do not mask strong hail/debris.
+                if ccv < 0.80 && z < 35.0 {
+                    data[idx] = 0;
+                    stats.clutter_masked += 1;
+                    continue;
                 }
             }
 

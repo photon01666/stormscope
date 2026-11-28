@@ -34,7 +34,7 @@ impl ScanMode {
             return m;
         }
         if let Some(dt) = median_dt_min {
-            if (1.0..=6.5).contains(&dt) {
+            if (1.0..6.6).contains(&dt) {
                 return ScanMode::Precip;
             }
             if (6.6..=30.0).contains(&dt) {

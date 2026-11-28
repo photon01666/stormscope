@@ -361,11 +361,33 @@ fn draw_secondary_pane(
         .as_ref()
         .is_none_or(|pane_app| pane_app.state.site_id != desired);
     if stale {
-        app.pane_apps[slot] = Some(Box::new(StormApp::new_secondary(
-            ui.ctx(),
-            app.render_state.clone(),
-            &desired,
-        )));
+        let mut new_pane = StormApp::new_secondary(ui.ctx(), app.render_state.clone(), &desired);
+        new_pane.pane_slot = Some(slot);
+        // Seed synced snapshots to match pane 1 so the first frame mirrors
+        // app-wide toggles instead of treating defaults as secondary edits.
+        new_pane.state.show_watches = app.state.show_watches;
+        new_pane.state.synced_show_watches = app.state.show_watches;
+        new_pane.state.show_wpc = app.state.show_wpc;
+        new_pane.state.synced_show_wpc = app.state.show_wpc;
+        new_pane.state.wpc_all_components = app.state.wpc_all_components;
+        new_pane.state.synced_wpc_all_components = app.state.wpc_all_components;
+        new_pane.state.wpc_component = app.state.wpc_component;
+        new_pane.state.synced_wpc_component = app.state.wpc_component;
+        new_pane.state.wpc_period = app.state.wpc_period;
+        new_pane.state.synced_wpc_period = app.state.wpc_period;
+        new_pane.state.wpc_opacity = app.state.wpc_opacity;
+        new_pane.state.synced_wpc_opacity = app.state.wpc_opacity;
+        new_pane.state.show_pwpf = app.state.show_pwpf;
+        new_pane.state.synced_show_pwpf = app.state.show_pwpf;
+        new_pane.state.pwpf_product = app.state.pwpf_product;
+        new_pane.state.synced_pwpf_product = app.state.pwpf_product;
+        new_pane.state.pwpf_day = app.state.pwpf_day;
+        new_pane.state.synced_pwpf_day = app.state.pwpf_day;
+        new_pane.state.pwpf_opacity = app.state.pwpf_opacity;
+        new_pane.state.synced_pwpf_opacity = app.state.pwpf_opacity;
+        new_pane.state.markers = app.state.markers.clone();
+        new_pane.state.synced_markers = app.state.markers.clone();
+        app.pane_apps[slot] = Some(Box::new(new_pane));
         if let (Some(product), Some(pane_app)) = (default_product, app.pane_apps[slot].as_mut()) {
             pane_app.state.moment = product;
         }
@@ -436,9 +458,16 @@ fn draw_secondary_pane(
             anchor,
         ));
     }
-    // User pins and the device GPS fix are app-level landmarks: show the same
-    // ones in every radar pane, not just pane 1.
-    pane.state.markers = app.state.markers.clone();
+    // User pins and the device GPS fix are app-level landmarks: adopt edits
+    // made in this secondary pane back to pane 1, otherwise mirror pane 1.
+    if !markers_equal(&pane.state.markers, &pane.state.synced_markers) {
+        app.state.markers = pane.state.markers.clone();
+        pane.state.synced_markers = pane.state.markers.clone();
+        app.state.persist_markers();
+    } else if !markers_equal(&pane.state.markers, &app.state.markers) {
+        pane.state.markers = app.state.markers.clone();
+        pane.state.synced_markers = app.state.markers.clone();
+    }
     pane.state.gps_fix = app.state.gps_fix;
     pane.sidebar_scale = app.sidebar_scale;
     // Station totals live in the app-wide Settings drawer, so the switch must
@@ -499,42 +528,83 @@ fn draw_secondary_pane(
                 .or_else(|| pane.state.outlook.clone());
         }
     }
-    // WPC winter outlook is app-wide. Adopt a change made in this pane's WPC
-    // page into pane 1 (which owns the fetch), then mirror pane 1 back.
-    let wpc_changed = pane.state.show_wpc != app.state.show_wpc
-        || pane.state.wpc_all_components != app.state.wpc_all_components
-        || pane.state.wpc_component != app.state.wpc_component
-        || pane.state.wpc_period != app.state.wpc_period
-        || (pane.state.wpc_opacity - app.state.wpc_opacity).abs() > f32::EPSILON;
-    if wpc_changed {
+    // WPC winter outlook is app-wide. Adopt changes made in this pane's WPC
+    // page (compared against what this pane last mirrored) into pane 1, then
+    // mirror pane 1 back so pane 1's own edits are never overwritten.
+    let wpc_fetch_changed = pane.state.show_wpc != pane.state.synced_show_wpc
+        || pane.state.wpc_all_components != pane.state.synced_wpc_all_components
+        || pane.state.wpc_component != pane.state.synced_wpc_component
+        || pane.state.wpc_period != pane.state.synced_wpc_period;
+    let wpc_opacity_changed =
+        (pane.state.wpc_opacity - pane.state.synced_wpc_opacity).abs() > f32::EPSILON;
+    if wpc_fetch_changed {
         app.state.show_wpc = pane.state.show_wpc;
         app.state.wpc_all_components = pane.state.wpc_all_components;
         app.state.wpc_component = pane.state.wpc_component;
         app.state.wpc_period = pane.state.wpc_period;
-        app.state.wpc_opacity = pane.state.wpc_opacity;
         app.state.wpc_layers.clear();
         if app.state.show_wpc {
             app.load_wpc();
         }
     }
+    if wpc_opacity_changed {
+        app.state.wpc_opacity = pane.state.wpc_opacity;
+    }
     pane.state.show_wpc = app.state.show_wpc;
+    pane.state.synced_show_wpc = app.state.show_wpc;
     pane.state.wpc_all_components = app.state.wpc_all_components;
+    pane.state.synced_wpc_all_components = app.state.wpc_all_components;
     pane.state.wpc_component = app.state.wpc_component;
+    pane.state.synced_wpc_component = app.state.wpc_component;
     pane.state.wpc_period = app.state.wpc_period;
+    pane.state.synced_wpc_period = app.state.wpc_period;
     pane.state.wpc_opacity = app.state.wpc_opacity;
+    pane.state.synced_wpc_opacity = app.state.wpc_opacity;
     pane.state.wpc_pending = app.state.wpc_pending;
-    if pane.state.wpc_layers.len() != app.state.wpc_layers.len()
-        || pane.state.wpc_layers.first().map(|l| l.issue.as_str())
-            != app.state.wpc_layers.first().map(|l| l.issue.as_str())
-    {
+    let wpc_layers_changed = pane.state.wpc_layers.len() != app.state.wpc_layers.len()
+        || pane
+            .state
+            .wpc_layers
+            .iter()
+            .zip(app.state.wpc_layers.iter())
+            .any(|(a, b)| {
+                a.component != b.component
+                    || a.period != b.period
+                    || a.issue != b.issue
+                    || a.features.len() != b.features.len()
+            });
+    if wpc_layers_changed {
         pane.state.wpc_layers = app.state.wpc_layers.clone();
     }
-    // WPC PWPF amounts/probabilities are nationwide and app-wide: pane 1 owns
-    // the fetch, every pane mirrors the selected layer.
+    // WPC PWPF amounts/probabilities are nationwide and app-wide: adopt edits
+    // from this pane into pane 1 (which owns the fetch), then mirror back.
+    let pwpf_fetch_changed = pane.state.show_pwpf != pane.state.synced_show_pwpf
+        || pane.state.pwpf_product != pane.state.synced_pwpf_product
+        || pane.state.pwpf_day != pane.state.synced_pwpf_day;
+    let pwpf_opacity_changed =
+        (pane.state.pwpf_opacity - pane.state.synced_pwpf_opacity).abs() > f32::EPSILON;
+    if pwpf_fetch_changed {
+        app.state.show_pwpf = pane.state.show_pwpf;
+        app.state.pwpf_product = pane.state.pwpf_product;
+        app.state.pwpf_day = pane.state.pwpf_day;
+        app.state.pwpf_layer = None;
+        app.state.pwpf_image = None;
+        app.state.pwpf_tex = None;
+        if app.state.show_pwpf {
+            app.load_pwpf();
+        }
+    }
+    if pwpf_opacity_changed {
+        app.state.pwpf_opacity = pane.state.pwpf_opacity;
+    }
     pane.state.show_pwpf = app.state.show_pwpf;
+    pane.state.synced_show_pwpf = app.state.show_pwpf;
     pane.state.pwpf_product = app.state.pwpf_product;
+    pane.state.synced_pwpf_product = app.state.pwpf_product;
     pane.state.pwpf_day = app.state.pwpf_day;
+    pane.state.synced_pwpf_day = app.state.pwpf_day;
     pane.state.pwpf_opacity = app.state.pwpf_opacity;
+    pane.state.synced_pwpf_opacity = app.state.pwpf_opacity;
     pane.state.pwpf_pending = app.state.pwpf_pending;
     let pwpf_changed = pane
         .state
@@ -563,15 +633,18 @@ fn draw_secondary_pane(
             Some((pane.state.view.center_lat, pane.state.view.center_lon));
     }
 
-    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-        ui.set_clip_rect(rect);
-        crate::ui::map::map(ui, pane);
-    });
+    let map_resp = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            ui.set_clip_rect(rect);
+            crate::ui::map::map(ui, pane)
+        })
+        .inner;
     pane.map_rect_at = Some(rect);
 
-    // Long-press on any radar pane toggles the main app's fullscreen. The
-    // secondary map intentionally does not toggle its own chrome.
-    secondary_long_press(ui.ctx(), app, rect);
+    // Long-press on any radar pane toggles the main app's fullscreen. Pass
+    // the map widget's response so holding controls in an overlapping popup
+    // cannot accidentally toggle fullscreen.
+    crate::ui::long_press_toggle_fullscreen(ui.ctx(), app, &map_resp);
 
     if chrome {
         let controls = super::controls_chip(
@@ -640,27 +713,13 @@ fn draw_secondary_pane(
     }
 }
 
-/// Long-press detection for a secondary pane. Unlike the primary map, this
-/// toggles the *main* app's fullscreen, so a long press works on either pane.
-fn secondary_long_press(ctx: &egui::Context, app: &mut StormApp, rect: Rect) {
-    let down = ctx.input(|i| i.pointer.any_down());
-    if !down {
-        app.state.fullscreen_press_handled = false;
-        return;
-    }
-    if app.state.fullscreen_press_handled {
-        return;
-    }
-    let long = ctx.input(|i| {
-        let p = &i.pointer;
-        p.latest_pos().is_some_and(|pos| rect.contains(pos))
-            && !p.is_decidedly_dragging()
-            && p.press_start_time().is_some_and(|t| i.time - t > 0.6)
-    });
-    if long {
-        app.state.fullscreen_press_handled = true;
-        crate::ui::set_fullscreen(ctx, app);
-    }
+fn markers_equal(a: &[crate::state::MapMarker], b: &[crate::state::MapMarker]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.lat.to_bits() == y.lat.to_bits()
+                && x.lon.to_bits() == y.lon.to_bits()
+                && x.label == y.label
+        })
 }
 
 /// Settings section: pane count and per-pane site selection.

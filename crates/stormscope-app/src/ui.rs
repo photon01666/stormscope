@@ -423,11 +423,11 @@ pub fn layout(ui: &mut egui::Ui, app: &mut StormApp) {
     wpc_detail_window(ui.ctx(), app, pane_area);
     // WPC PWPF snow/ice amount popup (clicking a band or the ice raster).
     pwpf_detail_window(ui.ctx(), app, pane_area);
-    reports::lsr_detail_window(ui.ctx(), app);
-    reports::mcd_detail_window(ui.ctx(), app);
+    reports::lsr_detail_window(ui.ctx(), app, pane_area);
+    reports::mcd_detail_window(ui.ctx(), app, pane_area);
 
     // Archived NWS text for a historical warning (clicked on the map).
-    alerts::archive_detail_popup(ui.ctx(), app);
+    alerts::archive_detail_popup(ui.ctx(), app, pane_area);
 
     // "Really load the last 2 hours?" confirmation, drawn over everything.
     last_two_hours_confirm(ui.ctx(), app);
@@ -578,10 +578,18 @@ pub(crate) fn secondary_analysis_windows(
     app: &mut StormApp,
     area: egui::Rect,
 ) {
-    // Warning detail lives with the pane that was clicked. Without this the
-    // click set the pane app's `alert_detail` but no window was ever drawn,
-    // so watches and warnings were only clickable in pane 1.
+    // Detail and analysis windows live with the pane that was clicked so
+    // secondary panes are fully interactive (warnings, reports, outlooks,
+    // stations, and analysis popups).
     alerts::alert_detail_popup(ctx, app, area);
+    alerts::archive_detail_popup(ctx, app, area);
+    outlook_detail_window(ctx, app, area);
+    wpc_detail_window(ctx, app, area);
+    pwpf_detail_window(ctx, app, area);
+    reports::lsr_detail_window(ctx, app, area);
+    reports::mcd_detail_window(ctx, app, area);
+    synoptic::synoptic_window(ctx, app, area);
+    ambient::ambient_window(ctx, app, area);
     sounding::sounding_window(ctx, app, area);
     hrrr::hrrr_window(ctx, app, area);
     ensemble::ensemble_window(ctx, app, area);
@@ -589,7 +597,6 @@ pub(crate) fn secondary_analysis_windows(
     midlevel::midlevel_window(ctx, app, area);
     vad::vad_window(ctx, app, area);
     totals::totals_window(ctx, app, area);
-    wpc_detail_window(ctx, app, area);
     verify::verification_window(ctx, app, area);
     trends::storm_trends_window(ctx, app, area);
 }
@@ -1296,24 +1303,21 @@ fn control_window_wheel(
     sliders: &[(u8, egui::Rect)],
     mut apply: impl FnMut(u8, f32),
 ) {
-    let Some(pointer) = ui.ctx().pointer_hover_pos() else {
+    let Some((target, _)) = sliders.iter().find(|(_, r)| ui.rect_contains_pointer(*r)) else {
         return;
     };
-    if !sliders.iter().any(|(_, r)| r.contains(pointer)) {
-        return;
-    }
-    let mut acc = 0.0f32;
+    let acc_id = ui.id().with("wheel_acc");
+    let mut acc = ui.ctx().data(|d| d.get_temp::<f32>(acc_id)).unwrap_or(0.0);
     let steps = ui
         .ctx()
         .input_mut(|i| map::consume_wheel_steps(&mut i.events, &mut acc));
+    ui.ctx().data_mut(|d| d.insert_temp(acc_id, acc));
     if steps == 0.0 {
         return;
     }
     ui.ctx()
         .input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
-    if let Some((target, _)) = sliders.iter().find(|(_, r)| r.contains(pointer)) {
-        apply(*target, steps);
-    }
+    apply(*target, steps);
 }
 
 /// chrono → jiff for the date picker (egui_extras 0.36's datepicker speaks
@@ -2949,10 +2953,27 @@ fn view3d_controls_window(ctx: &egui::Context, app: &mut StormApp) {
                 }
             });
             let (lo, hi) = radar_render::ColorTable::for_moment(app.state.view3d_moment).range();
+            let threshold_span = (hi - lo).abs();
+            let threshold_step = if threshold_span <= 2.0 {
+                0.02
+            } else if threshold_span <= 15.0 {
+                0.25
+            } else {
+                1.0
+            };
+            let threshold_wheel_step = if threshold_span <= 2.0 {
+                0.05
+            } else if threshold_span <= 15.0 {
+                0.5
+            } else {
+                2.0
+            };
             ui.horizontal(|ui| {
                 ui.label("Echo ≥");
-                let r = ui
-                    .add(egui::Slider::new(&mut app.state.view3d_threshold, lo..=hi).step_by(1.0));
+                let r = ui.add(
+                    egui::Slider::new(&mut app.state.view3d_threshold, lo..=hi)
+                        .step_by(threshold_step),
+                );
                 sliders.push((0, r.rect));
             });
             let r =
@@ -2967,10 +2988,9 @@ fn view3d_controls_window(ctx: &egui::Context, app: &mut StormApp) {
 
             let mut tilts: Vec<f32> = app
                 .state
-                .current()
-                .map(|f| {
-                    f.volume
-                        .sweeps
+                .display_volume_for(app.state.view3d_moment)
+                .map(|vol| {
+                    vol.sweeps
                         .iter()
                         .filter(|sw| sw.moment(app.state.view3d_moment).is_some())
                         .map(|sw| sw.elevation_deg)
@@ -3074,7 +3094,7 @@ fn view3d_controls_window(ctx: &egui::Context, app: &mut StormApp) {
 
             // --- Isosurfaces (echo shells) -------------------------------
             let ref_like = matches!(
-                app.state.moment,
+                app.state.view3d_moment,
                 Moment::Reflectivity | Moment::CompositeReflectivity
             );
             ui.horizontal(|ui| {
@@ -3112,7 +3132,7 @@ fn view3d_controls_window(ctx: &egui::Context, app: &mut StormApp) {
             });
 
             // --- Storm-relative motion (the SRM product's inputs) --------
-            if app.state.moment == Moment::StormRelativeVelocity {
+            if app.state.view3d_moment == Moment::StormRelativeVelocity {
                 ui.separator();
                 ui.label(
                     egui::RichText::new("Storm motion (SRM subtracts this)")
@@ -3194,7 +3214,7 @@ fn view3d_controls_window(ctx: &egui::Context, app: &mut StormApp) {
             control_window_wheel(ui, &sliders, |target, steps| match target {
                 0 => {
                     app.state.view3d_threshold =
-                        (app.state.view3d_threshold + 2.0 * steps).clamp(lo, hi);
+                        (app.state.view3d_threshold + threshold_wheel_step * steps).clamp(lo, hi);
                 }
                 1 => {
                     app.state.view3d_alpha =
@@ -3643,7 +3663,13 @@ fn controls_body(ui: &mut egui::Ui, app: &mut StormApp) {
         .iter()
         .map(|s| s.id)
         .collect();
-    let mut selected = app.state.site_id.clone();
+    let draft_id = egui::Id::new("stormscope.settings.site_draft");
+    let mut selected = ui
+        .ctx()
+        .data(|d| d.get_temp::<(String, String)>(draft_id))
+        .filter(|(active, _)| active == &app.state.site_id)
+        .map(|(_, draft)| draft)
+        .unwrap_or_else(|| app.state.site_id.clone());
     egui::ComboBox::from_id_salt("site")
         .selected_text(selected.clone())
         .show_ui(ui, |ui| {
@@ -3651,6 +3677,8 @@ fn controls_body(ui: &mut egui::Ui, app: &mut StormApp) {
                 ui.selectable_value(&mut selected, id.to_string(), id);
             }
         });
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(draft_id, (app.state.site_id.clone(), selected.clone())));
     ui.horizontal(|ui| {
         if ui.button("Apply site").clicked() {
             app.open_site(&selected);
@@ -3929,6 +3957,12 @@ fn controls_body(ui: &mut egui::Ui, app: &mut StormApp) {
         .changed()
     {
         app.state.view3d_open = view3d_open;
+        if view3d_open && app.state.radar_panes > 1 {
+            app.state.radar_panes = 1;
+            app.state.maximized_pane = None;
+            app.pane_apps.clear();
+            app.state.persist_pane_defaults();
+        }
         if !view3d_open {
             app.state.pane_max = crate::state::PaneMax::None;
         }
@@ -4079,10 +4113,16 @@ fn controls_body(ui: &mut egui::Ui, app: &mut StormApp) {
     if let Some(i) = del {
         if i < app.state.markers.len() {
             app.state.markers.remove(i);
-        }
-        if app.state.pending_marker == Some(i) {
-            app.state.pending_marker = None;
-            app.state.pending_marker_label.clear();
+            match app.state.pending_marker {
+                Some(p) if p == i => {
+                    app.state.pending_marker = None;
+                    app.state.pending_marker_label.clear();
+                }
+                Some(p) if p > i => {
+                    app.state.pending_marker = Some(p - 1);
+                }
+                _ => {}
+            }
         }
         app.state.persist_markers();
     }
@@ -4731,15 +4771,18 @@ fn archive_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) {
             let first = app.state.archive_start + 1;
             let last = app.state.archive_start + app.state.archive_len;
             ui.horizontal(|ui| {
-                let at_oldest = app.state.archive_start == 0;
+                // `archive_start == 0` is the newest window of the day; higher
+                // indices move earlier in time.
+                let has_earlier = last < app.state.archive_total;
+                let has_later = app.state.archive_start > 0;
                 if ui
-                    .add_enabled(at_oldest, egui::Button::new("◀ earlier"))
+                    .add_enabled(has_earlier, egui::Button::new("◀ earlier"))
                     .clicked()
                 {
                     let _ = app.tx.send(crate::app::DataCmd::ArchiveWindowShift(-1));
                 }
                 if ui
-                    .add_enabled(last < app.state.archive_total, egui::Button::new("later ▶"))
+                    .add_enabled(has_later, egui::Button::new("later ▶"))
                     .clicked()
                 {
                     let _ = app.tx.send(crate::app::DataCmd::ArchiveWindowShift(1));
@@ -5084,7 +5127,7 @@ fn outlook_detail_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Re
     );
     let mut open = true;
     let mut window = egui::Window::new(format!("SPC Day {day} outlook"))
-        .id(egui::Id::new("stormscope.outlook.detail"))
+        .id(app.window_id("stormscope.outlook.detail"))
         // Centered *by its top-left corner*, not by a pivot: egui's pivot
         // is for anchored areas, and with a center pivot every size change
         // also shifts the stored position — which fights the resize drag.
@@ -5128,6 +5171,33 @@ fn outlook_detail_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Re
                 .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     if let Some(f) = o.features.iter().find(|f| f.dn == dn) {
+                        let (heading, desc) = if o.ty.is_probability() {
+                            if f.label.trim().parse::<f64>().is_ok() {
+                                let pct = f.probability_text();
+                                (
+                                    format!("{pct} {} Probability", o.ty.label()),
+                                    format!(
+                                        "{pct} chance of {} within 25 miles of a point.",
+                                        o.ty.noun()
+                                    ),
+                                )
+                            } else {
+                                let title = if f.name.is_empty() {
+                                    f.label.clone()
+                                } else {
+                                    f.name.clone()
+                                };
+                                (
+                                    format!("{} — {title}", o.ty.label()),
+                                    format!(
+                                        "Significant {} threat area within 25 miles of a point.",
+                                        o.ty.noun()
+                                    ),
+                                )
+                            }
+                        } else {
+                            (f.headline(), f.description().to_string())
+                        };
                         ui.horizontal_wrapped(|ui| {
                             let (rect, _) = ui.allocate_exact_size(
                                 egui::vec2(12.0 * scale, 12.0 * scale),
@@ -5138,11 +5208,15 @@ fn outlook_detail_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Re
                                 2.0,
                                 egui::Color32::from_rgb(f.stroke[0], f.stroke[1], f.stroke[2]),
                             );
-                            ui.heading(f.headline());
+                            ui.heading(heading);
                         });
-                        ui.label(egui::RichText::new(f.description()));
+                        ui.label(egui::RichText::new(desc));
                     }
-                    let mut meta = vec![format!("SPC Day {day} Convective Outlook")];
+                    let mut meta = vec![if o.ty.is_probability() {
+                        format!("SPC Day {day} {} Outlook", o.ty.label())
+                    } else {
+                        format!("SPC Day {day} Convective Outlook")
+                    }];
                     if !o.forecaster.is_empty() {
                         meta.push(o.forecaster.clone());
                     }
@@ -5269,7 +5343,7 @@ fn wpc_detail_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) 
     );
     let mut open = true;
     let mut window = egui::Window::new("WPC winter outlook")
-        .id(egui::Id::new("stormscope.wpc.detail"))
+        .id(app.window_id("stormscope.wpc.detail"))
         .default_pos(centered_popup_pos(ctx, size))
         .max_width((screen.x - 16.0).max(200.0))
         .min_size(min_size);
@@ -5480,7 +5554,7 @@ fn pwpf_detail_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect)
     );
     let mut open = true;
     let mut window = egui::Window::new("WPC winter amounts")
-        .id(egui::Id::new("stormscope.pwpf.detail"))
+        .id(app.window_id("stormscope.pwpf.detail"))
         .default_pos(centered_popup_pos(ctx, size))
         .max_width((screen.x - 16.0).max(200.0))
         .min_size(min_size);

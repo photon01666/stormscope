@@ -58,7 +58,7 @@ pub fn compare(qpe: &Mosaic, totals: &[StationTotals], hours: u16) -> QpeVerific
             continue;
         }
         let qpe_in = f64::from(mm) / 25.4;
-        if !(gauge_in.is_finite() && qpe_in.is_finite()) {
+        if !(gauge_in.is_finite() && gauge_in >= 0.0 && qpe_in.is_finite()) {
             continue;
         }
         pairs.push(QpeGaugePair {
@@ -115,7 +115,7 @@ pub fn compare(qpe: &Mosaic, totals: &[StationTotals], hours: u16) -> QpeVerific
                 .iter()
                 .map(|p| (p.gauge_in - mean_gauge_in) * (p.qpe_in - mean_qpe_in))
                 .sum::<f64>();
-            Some(cov / (var_g.sqrt() * var_q.sqrt()))
+            Some((cov / (var_g.sqrt() * var_q.sqrt())).clamp(-1.0, 1.0))
         }
     };
 
@@ -137,19 +137,19 @@ pub fn compare(qpe: &Mosaic, totals: &[StationTotals], hours: u16) -> QpeVerific
 /// The station's rainfall bucket matching `hours` (1, 3, 6 or 24). Returns
 /// `None` for a station that does not report that bucket.
 pub fn gauge_for_hours(station: &StationTotals, hours: u16) -> Option<f64> {
-    let needle = match hours {
-        1 => "last hour",
-        3 => "last 3 hours",
-        6 => "last 6 hours",
-        24 => "last 24 hours",
-        _ => return None,
-    };
     station
         .buckets
         .iter()
         .find(|(label, _)| {
             let l = label.to_ascii_lowercase();
-            l.contains("rain") && l.contains(needle) && !l.contains("snow") && !l.contains("ice")
+            let matches_window = match hours {
+                1 => l.contains("last hour") || l.contains("· 1 hour"),
+                3 => l.contains("last 3 hours") || l.contains("· 3 hours"),
+                6 => l.contains("last 6 hours") || l.contains("· 6 hours"),
+                24 => l.contains("last 24 hours") || l.contains("· 24 hours"),
+                _ => false,
+            };
+            l.contains("rain") && matches_window && !l.contains("snow") && !l.contains("ice")
         })
         .map(|(_, value)| *value)
 }

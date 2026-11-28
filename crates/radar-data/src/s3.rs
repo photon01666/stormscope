@@ -93,7 +93,9 @@ impl ArchiveVolumeRef {
     /// Cache-relative path for this volume's gzipped bytes
     /// (`l2/<site>/<name>.gz` under the [`DiskCache`] root).
     pub fn cache_rel(&self) -> String {
-        format!("l2/{}/{}.gz", self.site, self.file_name())
+        let name = self.file_name();
+        let stem = name.strip_suffix(".gz").unwrap_or(name);
+        format!("l2/{}/{stem}.gz", self.site)
     }
 }
 
@@ -236,9 +238,14 @@ impl S3Source {
         if bytes.is_empty() {
             return Err(anyhow!("downloaded object {} is empty", r.key));
         }
-        // Normalize the cache to gzip regardless of how the bucket stores the
-        // object (the Unidata mirror serves raw Archive II `AR2V` bytes).
-        let gz = gzip(&bytes).context("gzip-compressing volume for cache")?;
+        // Normalize the cache to single-member gzip regardless of how the
+        // bucket stores the object (pre-2016 objects are already `.gz`; modern
+        // objects are raw Archive II `AR2V` bytes).
+        let gz = if bytes.starts_with(&[0x1f, 0x8b]) {
+            bytes
+        } else {
+            gzip(&bytes).context("gzip-compressing volume for cache")?
+        };
         self.cache.write(&rel, &gz)?;
         let _ = self.cache.sweep(); // opportunistic size cap
         #[cfg(target_os = "android")]
@@ -391,7 +398,7 @@ fn realtime_poll_loop(
         let mut assembled: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
         let mut epoch: Option<NaiveDateTime> = None;
         let mut start_seq: Option<usize> = None;
-        let mut saw_end = false;
+        let mut end_seq: Option<usize> = None;
         let mut last_progress = Instant::now();
 
         loop {
@@ -435,12 +442,13 @@ fn realtime_poll_loop(
             chunks.sort_by_key(|c| c.sequence());
 
             // Volume directories are recycled round-robin: if a Start chunk
-            // for a NEW epoch appears (or the first one arrives late), reset
-            // the assembly so stale chunks from the previous rotation can't
-            // contaminate this volume.
+            // for a NEW epoch appears (or the first one arrives late), pick the
+            // newest epoch and reset the assembly so stale chunks from the
+            // previous rotation can't contaminate this volume.
             if let Some(start) = chunks
                 .iter()
-                .find(|c| c.chunk_type() == nexrad_data::aws::realtime::ChunkType::Start)
+                .filter(|c| c.chunk_type() == nexrad_data::aws::realtime::ChunkType::Start)
+                .max_by_key(|c| *c.date_time_prefix())
             {
                 let prefix = *start.date_time_prefix();
                 if epoch != Some(prefix) {
@@ -454,7 +462,7 @@ fn realtime_poll_loop(
                     // Chunk sequences are 1-based ("001-S" is the first chunk).
                     start_seq = Some(start.sequence());
                     assembled.clear();
-                    saw_end = false;
+                    end_seq = None;
                     last_progress = Instant::now();
                 }
             }
@@ -466,7 +474,7 @@ fn realtime_poll_loop(
             let mut downloaded = 0usize;
             for chunk in &chunks {
                 if chunk.chunk_type() == nexrad_data::aws::realtime::ChunkType::End {
-                    saw_end = true;
+                    end_seq = Some(chunk.sequence());
                 }
                 if assembled.contains_key(&chunk.sequence()) {
                     continue;
@@ -492,30 +500,28 @@ fn realtime_poll_loop(
                 }
             }
             log::debug!(
-                "realtime {site}: volume {} listing: {} chunks, {} downloaded, {} assembled, end={saw_end}",
+                "realtime {site}: volume {} listing: {} chunks, {} downloaded, {} assembled, end={end_seq:?}",
                 volume.as_number(),
                 chunks.len(),
                 downloaded,
                 assembled.len()
             );
 
-            if saw_end && !assembled.is_empty() {
-                // Concatenate strictly in sequence order, starting at the
-                // Start chunk's (1-based) sequence; gaps mean the volume
-                // can't be trusted.
+            if let Some(end) = end_seq
+                && !assembled.is_empty()
+            {
+                // Concatenate strictly in sequence order from start_seq through
+                // end_seq (inclusive); if any chunk (including the End chunk)
+                // failed transiently, keep retrying until stall timeout rather
+                // than caching a truncated volume.
                 let have: Vec<usize> = assembled.keys().copied().collect();
-                let contiguous_from_start = match (have.first(), start_seq) {
-                    (Some(&first), Some(seq)) => {
-                        first == seq && have.windows(2).all(|w| w[1] == w[0] + 1)
+                let complete = match (have.first(), have.last(), start_seq) {
+                    (Some(&first), Some(&last), Some(seq)) => {
+                        first == seq && last == end && have.windows(2).all(|w| w[1] == w[0] + 1)
                     }
                     _ => false,
                 };
-                if !contiguous_from_start {
-                    log::warn!(
-                        "realtime {site}: volume {} has chunk gaps ({have:?}, start {start_seq:?}); skipping",
-                        volume.as_number()
-                    );
-                } else {
+                if complete {
                     let mut bytes = Vec::new();
                     for data in assembled.values() {
                         bytes.extend_from_slice(data);
@@ -556,8 +562,8 @@ fn realtime_poll_loop(
                             volume.as_number()
                         ),
                     }
+                    break; // advance to next volume
                 }
-                break; // advance to next volume
             }
 
             if last_progress.elapsed() > REALTIME_STALL_TIMEOUT {

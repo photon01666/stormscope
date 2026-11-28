@@ -52,40 +52,75 @@ impl MetarSource {
     /// Latest METARs inside `bbox` = [south, west, north, east].
     pub fn latest_in_bbox(&self, bbox: [f64; 4]) -> Result<Vec<SynopticStation>> {
         let url = metar_url(bbox);
-        let reports: Value = self
+        let resp = self
             .client
             .get(&url)
             .send()
             .context("requesting METAR observations")?
             .error_for_status()
-            .context("METAR HTTP error")?
-            .json()
-            .context("parsing METAR JSON")?;
-        let mut out = Vec::new();
+            .context("METAR HTTP error")?;
+        if resp.status() == reqwest::StatusCode::NO_CONTENT {
+            return Ok(Vec::new());
+        }
+        let reports: Value = resp.json().context("parsing METAR JSON")?;
+        // Deduplicate by icaoId keeping the newest reportTime/obsTime so
+        // 20-minute AWOS updates / SPECIs do not stack duplicate station badges.
+        let mut by_id: std::collections::HashMap<String, (i64, SynopticStation)> =
+            std::collections::HashMap::new();
         for report in reports.as_array().into_iter().flatten() {
             if let Some(station) = parse_report(report) {
-                out.push(station);
+                let ts = report
+                    .get("obsTime")
+                    .and_then(Value::as_i64)
+                    .or_else(|| {
+                        report
+                            .get("reportTime")
+                            .and_then(Value::as_str)
+                            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                            .map(|t| t.timestamp())
+                    })
+                    .unwrap_or(i64::MIN);
+                let replace = by_id
+                    .get(&station.stid)
+                    .is_none_or(|(prev_ts, _)| ts >= *prev_ts);
+                if replace {
+                    by_id.insert(station.stid.clone(), (ts, station));
+                }
             }
         }
+        let mut out: Vec<SynopticStation> = by_id.into_values().map(|(_, s)| s).collect();
+        out.sort_by(|a, b| a.stid.cmp(&b.stid));
         Ok(out)
     }
 
     /// Recent reports for one airport, newest first.
     pub fn history(&self, stid: &str, hours: u8) -> Result<MetarHistory> {
+        let encoded_stid: String = stid
+            .trim()
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect();
         let url = format!(
             "{METAR_URL}?ids={}&format=json&hours={}",
-            stid.trim(),
+            encoded_stid,
             hours.clamp(1, 24)
         );
-        let reports: Value = self
+        let resp = self
             .client
             .get(&url)
             .send()
             .context("requesting METAR history")?
             .error_for_status()
-            .context("METAR history HTTP error")?
-            .json()
-            .context("parsing METAR history JSON")?;
+            .context("METAR history HTTP error")?;
+        if resp.status() == reqwest::StatusCode::NO_CONTENT {
+            bail!("METAR history for {stid} had no usable reports");
+        }
+        let reports: Value = resp.json().context("parsing METAR history JSON")?;
         let mut observations = reports
             .as_array()
             .into_iter()
@@ -214,14 +249,34 @@ fn parse_report(v: &Value) -> Option<SynopticStation> {
 }
 
 fn parse_visibility(s: &str) -> Option<f64> {
-    let digits = s
+    let cleaned = s
         .trim()
-        .trim_end_matches('+')
-        .split_whitespace()
-        .next()?
+        .trim_start_matches(['M', 'm', 'P', 'p'])
+        .trim_end_matches('+');
+    let mut parts = cleaned.split_whitespace();
+    let first = parts.next()?;
+    let parse_frac = |tok: &str| -> Option<f64> {
+        let (num, den) = tok.split_once('/')?;
+        let n = num.parse::<f64>().ok()?;
+        let d = den.parse::<f64>().ok()?;
+        if !n.is_finite() || !d.is_finite() || d <= 0.0 || n < 0.0 {
+            return None;
+        }
+        Some(n / d)
+    };
+    if let Some(frac) = parse_frac(first) {
+        return Some(frac);
+    }
+    let whole = first
         .parse::<f64>()
-        .ok()?;
-    Some(digits)
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)?;
+    if let Some(second) = parts.next()
+        && let Some(frac) = parse_frac(second)
+    {
+        return Some(whole + frac);
+    }
+    Some(whole)
 }
 
 fn cover_percent(cover: &str) -> f64 {
@@ -270,7 +325,9 @@ mod tests {
     #[test]
     fn parses_visibility_strings() {
         assert_eq!(parse_visibility("10+"), Some(10.0));
-        assert_eq!(parse_visibility("3/4"), None);
+        assert_eq!(parse_visibility("3/4"), Some(0.75));
+        assert_eq!(parse_visibility("1 1/2"), Some(1.5));
+        assert_eq!(parse_visibility("M1/4"), Some(0.25));
         assert_eq!(parse_visibility("5"), Some(5.0));
     }
 

@@ -22,7 +22,7 @@ pub fn synoptic_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect
     let mut close_requested = false;
 
     let mut window = egui::Window::new("Station observation")
-        .id(egui::Id::new("stormscope.synoptic"))
+        .id(app.window_id("stormscope.synoptic"))
         .default_pos(super::centered_popup_pos(ctx, size));
     #[cfg(target_os = "android")]
     if fill {
@@ -150,17 +150,21 @@ pub fn synoptic_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect
                     {
                         metar_history_chart(ui, history);
                         ui.add_space(4.0);
+                        let fmt_f = |c: Option<f64>| {
+                            c.filter(|v| v.is_finite())
+                                .map(|c| format!("{:.0}°F", c * 9.0 / 5.0 + 32.0))
+                                .unwrap_or_else(|| "—".into())
+                        };
                         for obs in history.observations.iter().take(8) {
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "{}Z · {} · {:.0}°F / {:.0}°F · {}",
+                                    "{}Z · {} · {} / {} · {}",
                                     obs.time.format("%H:%M"),
                                     obs.cover.as_deref().unwrap_or("—"),
-                                    obs.temp_c.map(|c| c * 9.0 / 5.0 + 32.0).unwrap_or(f64::NAN),
-                                    obs.dewpoint_c
-                                        .map(|c| c * 9.0 / 5.0 + 32.0)
-                                        .unwrap_or(f64::NAN),
+                                    fmt_f(obs.temp_c),
+                                    fmt_f(obs.dewpoint_c),
                                     obs.wind_speed_ms
+                                        .filter(|v| v.is_finite())
                                         .map(|v| format!("{:.0} mph", v * 2.236_94))
                                         .unwrap_or_else(|| "—".into()),
                                 ))

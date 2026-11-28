@@ -38,15 +38,21 @@ pub fn rotation_signatures(
     site_lat: f64,
     site_lon: f64,
 ) -> Vec<RotationSignature> {
+    let preferred = if volume
+        .sweeps
+        .iter()
+        .any(|s| s.moment(Moment::DealiasedVelocity).is_some())
+    {
+        Moment::DealiasedVelocity
+    } else {
+        Moment::Velocity
+    };
     let mut out = Vec::new();
     for sweep in &volume.sweeps {
         if sweep.elevation_deg > 4.0 {
             continue;
         }
-        let Some(md) = sweep
-            .moment(Moment::DealiasedVelocity)
-            .or_else(|| sweep.moment(Moment::Velocity))
-        else {
+        let Some(md) = sweep.moment(preferred) else {
             continue;
         };
         if md.ray_count < 8 || md.gate_count < 4 {
@@ -110,6 +116,9 @@ pub fn rotation_signatures(
                     continue;
                 };
                 let ref_ray = nearest_azimuth_ray(ref_sweep, az.to_degrees());
+                if rf.gate_size_m <= 0.0 || !rf.gate_size_m.is_finite() {
+                    continue;
+                }
                 let rg = ((range_m - f64::from(rf.range_start_m)) / f64::from(rf.gate_size_m))
                     .round() as isize;
                 if rg < 0 || rg as usize >= rf.gate_count {
@@ -237,8 +246,9 @@ pub fn hail_swath(volumes: &[&Volume], site_lat: f64, site_lon: f64) -> Vec<Hail
         }
     }
     let mut out: Vec<HailCore> = bins.into_values().collect();
-    out.sort_by(|a, b| a.time.cmp(&b.time));
+    out.sort_by_key(|a| std::cmp::Reverse(a.time));
     out.truncate(60);
+    out.sort_by_key(|a| a.time);
     out
 }
 

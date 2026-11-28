@@ -46,13 +46,38 @@ pub fn apply(ctx: &egui::Context, app: &mut StormApp) {
     stop_updates();
 }
 
-/// Ask for a fresh fix (the map's GPS chip). The last fix is discarded so the
-/// result is a live one, not whatever was cached at launch.
+/// Ask for a fresh fix (the map's GPS chip). The last fix is discarded
+/// synchronously before polling resumes so the UI thread cannot immediately
+/// re-read the stale cached fix before Java's main thread handles the request.
 pub fn request(state: &mut AppState) {
+    clear_fix();
     state.gps_applied = false;
     state.gps_waiting = true;
     state.gps_polled_at = f64::NEG_INFINITY;
     call_void("request");
+}
+
+fn clear_fix() {
+    let Some(app) = ANDROID_APP.get() else {
+        return;
+    };
+    let vm_ptr = app.vm_as_ptr() as usize;
+    let activity_ptr = app.activity_as_ptr() as usize;
+    let vm = unsafe { jni::JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
+    let res = vm.attach_current_thread(|env| {
+        let activity =
+            unsafe { jni::objects::JObject::from_raw(env, activity_ptr as jni::sys::jobject) };
+        env.call_method(
+            &activity,
+            jni::jni_str!("stormscopeClearLocation"),
+            jni::jni_sig!("()V"),
+            &[],
+        )?;
+        Ok::<(), jni::errors::Error>(())
+    });
+    if let Err(e) = res {
+        log::warn!("GPS clear JNI failed: {e}");
+    }
 }
 
 fn apply_fix(app: &mut StormApp, lat: f64, lon: f64) {

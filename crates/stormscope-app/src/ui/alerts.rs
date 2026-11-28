@@ -37,19 +37,9 @@ fn station_relative(w: &Warning, site_lat: f64, site_lon: f64, site_id: &str) ->
 /// County-based events (no polygon) carry no coordinates, so they never
 /// appear in a station-restricted view.
 fn historic_belongs_to(w: &HistoricWarning, site_id: &str) -> bool {
-    let Some(ring) = w.polygon.as_ref().and_then(|r| r.first()) else {
+    let Some((lat, lon)) = ring_centroid(&w.polygon) else {
         return false;
     };
-    if ring.is_empty() {
-        return false;
-    }
-    let n = ring.len() as f64;
-    let (mut slon, mut slat) = (0.0f64, 0.0f64);
-    for (lon, lat) in ring {
-        slon += lon;
-        slat += lat;
-    }
-    let (lat, lon) = (slat / n, slon / n);
     radar_core::sites::SITES
         .iter()
         .min_by(|a, b| {
@@ -497,10 +487,21 @@ pub(super) fn warning_stack_at<'a>(
                 nearest = nearest.min(super::map::point_segment_distance(px, py, ax, ay, bx, by));
             }
         }
-        let area = rings.first().map_or(f64::INFINITY, |r| ring_area(r));
+        let mut area_sum = 0.0f64;
+        let mut has_ring = false;
+        for ring in rings {
+            if ring.len() >= 3 {
+                area_sum += ring_area(ring);
+                has_ring = true;
+            }
+        }
+        let area = if has_ring { area_sum } else { f64::INFINITY };
         if nearest <= edge_px {
             edges.push((w, nearest, area));
-        } else if rings.first().is_some_and(|r| ring_contains(r, lon, lat)) {
+        } else if rings
+            .iter()
+            .any(|r| r.len() >= 3 && ring_contains(r, lon, lat))
+        {
             insides.push((w, area));
         }
     }
@@ -840,6 +841,9 @@ pub fn alerts_popup(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) {
                     let groups = group_by_event(&rows);
                     let mut shown = 0usize;
                     'groups: for (event, items) in &groups {
+                        if shown >= MAX_ROWS {
+                            break 'groups;
+                        }
                         alert_group_header(ui, event, items.len(), scale);
                         for &w in items {
                             if shown >= MAX_ROWS {
@@ -894,6 +898,14 @@ pub fn alerts_popup(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) {
         *open = false;
     }
 
+    if let Some(site_id) = switch_to {
+        // Switch site first: `select_site` clears `alerts_focus` and
+        // `alert_detail`, so focus/detail must be applied afterwards.
+        if app.state.view.zoom < 8.5 {
+            app.state.view.zoom = 8.5;
+        }
+        app.select_site(&site_id);
+    }
     if let Some((lat, lon)) = center_on {
         // Pan only — keep the user's zoom, they are hunting one warning.
         app.state.view.center_lat = lat;
@@ -920,15 +932,6 @@ pub fn alerts_popup(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) {
     }
     if let Some(id) = detail {
         app.state.alert_detail = Some(id);
-    }
-    if let Some(site_id) = switch_to {
-        // Loading a station takes a few seconds (its frames do not exist
-        // yet); zoom in if the view is too far out for a warning-sized area,
-        // so the alert is actually visible once the data lands.
-        if app.state.view.zoom < 8.5 {
-            app.state.view.zoom = 8.5;
-        }
-        app.select_site(&site_id);
     }
 
     if let Some(action) = archive_action {
@@ -1156,7 +1159,7 @@ fn archive_tab_ui(
                 for &(i, w) in items {
                     let tz = crate::timefmt::central();
                     let issued = w.issued.with_timezone(tz).format("%H:%M");
-                    let expires = w.expires.with_timezone(tz).format("%H:%M");
+                    let expires = w.expires.with_timezone(tz).format("%H:%M %Z");
                     let dist = ring_centroid(&w.polygon)
                         .map(|(lat, lon)| {
                             let km = radar_render::surface_distance_m(lon, lat, site_lon, site_lat)
@@ -1199,7 +1202,7 @@ fn archive_tab_ui(
                             });
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "WFO {} · {issued} → {expires} CDT{dist}{county}",
+                                    "WFO {} · {issued} → {expires}{dist}{county}",
                                     w.office
                                 ))
                                 .weak()
@@ -1228,7 +1231,7 @@ fn archive_tab_ui(
 /// clicking its polygon on the map. The IEM day-files carry metadata and
 /// polygons only; the full bulletin is fetched once, on demand, and cached
 /// forever. The popup also hosts the radar jump.
-pub fn archive_detail_popup(ctx: &egui::Context, app: &mut StormApp) {
+pub fn archive_detail_popup(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) {
     let Some(id) = app.state.archive_detail.clone() else {
         return;
     };
@@ -1251,82 +1254,105 @@ pub fn archive_detail_popup(ctx: &egui::Context, app: &mut StormApp) {
         app.state.archive_text_requested.insert(id.clone());
     }
 
-    let scale = app.sidebar_scale.max(1.0);
+    let fill = cfg!(target_os = "android");
+    let scale = super::big_text_scale(app);
+    let screen = ctx.content_rect().size();
     let size = super::popup_size(ctx, scale, 640.0, 520.0);
+    let max_h = super::popup_max_height(ctx, scale);
+    let min_size = egui::vec2(
+        (420.0 * scale).min((screen.x - 24.0).max(200.0)),
+        (240.0 * scale).min((screen.y - 90.0).max(160.0)),
+    );
     let tz = crate::timefmt::central();
     let issued = h.issued.with_timezone(tz).format("%a %b %-d %H:%M");
-    let expires = h.expires.with_timezone(tz).format("%H:%M");
+    let expires = h.expires.with_timezone(tz).format("%H:%M %Z");
     let mut open = true;
-    egui::Window::new(format!("{} — NWS text", h.event))
-        .id(egui::Id::new("stormscope.archive_text"))
-        .open(&mut open)
-        .default_size(size)
-        .max_height(super::popup_max_height(ctx, scale))
-        .min_size(egui::vec2(420.0 * scale, 240.0 * scale))
-        .default_pos(super::centered_popup_pos(ctx, size))
-        .resizable(true)
-        .show(ctx, |ui| {
-            super::apply_text_scale(ui, scale);
-            ui.horizontal(|ui| {
-                ui.strong(&h.event);
-                ui.label(egui::RichText::new(format!("· WFO {}", h.office)).weak());
-            });
-            ui.label(
-                egui::RichText::new(format!("{issued} → {expires} CDT · {}", h.ugc))
-                    .weak()
-                    .small(),
-            );
-            ui.horizontal(|ui| {
-                if ui
-                    .button("⏪ Load radar at this time")
-                    .on_hover_text(
-                        "Switches to the radar that covered this warning and                          pulls the archive data around its issuance",
-                    )
-                    .clicked()
-                {
-                    if let Some(idx) = app.state.archive_warnings.iter().position(|w| w.id == id)
-                    {
-                        jump_to_warning(app, idx);
-                    }
-                }
-                if ui
-                    .button("Center map")
-                    .on_hover_text("Pan the map to this warning's polygon")
-                    .clicked()
-                {
-                    if let Some((lat, lon)) = ring_centroid(&h.polygon) {
-                        app.state.view.center_lat = lat;
-                        app.state.view.center_lon = lon;
-                    }
-                }
-            });
-            ui.separator();
-            match app.state.archive_texts.get(&id) {
-                Some(Some(text)) => {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(text).monospace().size(12.0 * scale),
-                                )
-                                .wrap(),
-                            );
-                        });
-                }
-                Some(None) => {
-                    ui.label(
-                        egui::RichText::new("The NWS text for this product is unavailable.")
-                            .weak(),
-                    );
-                }
-                None => {
-                    ui.label(egui::RichText::new("loading the archived NWS text…").weak());
+    #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
+    let mut close_requested = false;
+    let mut window = egui::Window::new(format!("{} — NWS text", h.event))
+        .id(app.window_id("stormscope.archive_text"))
+        .default_pos(super::centered_popup_pos(ctx, size));
+    #[cfg(target_os = "android")]
+    if fill {
+        window = window.title_bar(false);
+    }
+    window = if fill {
+        let inset = area.shrink2(egui::vec2(4.0, 8.0));
+        window.fixed_rect(inset).movable(false).resizable(false)
+    } else {
+        window
+            .default_size(size)
+            .max_width((screen.x - 16.0).max(200.0))
+            .max_height(max_h)
+            .min_size(min_size)
+            .resizable(true)
+    };
+    window.open(&mut open).show(ctx, |ui| {
+        #[cfg(target_os = "android")]
+        if fill {
+            close_requested |= super::phone_header(ui, &format!("{} — NWS text", h.event));
+        }
+        super::apply_text_scale(ui, scale);
+        ui.horizontal(|ui| {
+            ui.strong(&h.event);
+            ui.label(egui::RichText::new(format!("· WFO {}", h.office)).weak());
+        });
+        ui.label(
+            egui::RichText::new(format!("{issued} → {expires} · {}", h.ugc))
+                .weak()
+                .small(),
+        );
+        ui.horizontal(|ui| {
+            if ui
+                .button("⏪ Load radar at this time")
+                .on_hover_text(
+                    "Switches to the radar that covered this warning and pulls the archive data around its issuance",
+                )
+                .clicked()
+            {
+                if let Some(idx) = app.state.archive_warnings.iter().position(|w| w.id == id) {
+                    jump_to_warning(app, idx);
                 }
             }
-            super::fill_popup_height(ui);
+            if ui
+                .button("Center map")
+                .on_hover_text("Pan the map to this warning's polygon")
+                .clicked()
+            {
+                if let Some((lat, lon)) = ring_centroid(&h.polygon) {
+                    app.state.view.center_lat = lat;
+                    app.state.view.center_lon = lon;
+                }
+            }
         });
-    if !open {
+        ui.separator();
+        match app.state.archive_texts.get(&id) {
+            Some(Some(text)) => {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(text).monospace().size(12.0 * scale),
+                            )
+                            .wrap(),
+                        );
+                    });
+            }
+            Some(None) => {
+                ui.label(
+                    egui::RichText::new("The NWS text for this product is unavailable.").weak(),
+                );
+            }
+            None => {
+                ui.label(egui::RichText::new("loading the archived NWS text…").weak());
+            }
+        }
+        if !fill {
+            super::fill_popup_height(ui);
+        }
+    });
+    if !open || close_requested {
         app.state.archive_detail = None;
     }
 }
@@ -1414,14 +1440,7 @@ pub fn alert_detail_popup(ctx: &egui::Context, app: &mut StormApp, area: egui::R
     // A secondary pane's detail is a separate window from pane 1's. Sharing
     // egui's id made two open alerts fight over one position/size (and look
     // like the pane click did nothing).
-    let window_id = if app.is_secondary {
-        egui::Id::new((
-            "stormscope.alert.detail.pane",
-            app as *const StormApp as usize,
-        ))
-    } else {
-        egui::Id::new("stormscope.alert.detail")
-    };
+    let window_id = app.window_id("stormscope.alert.detail");
     let mut window = egui::Window::new("NOAA alert details")
         .id(window_id)
         // Centered *by its top-left corner*, not by a pivot: egui's pivot

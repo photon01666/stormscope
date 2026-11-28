@@ -147,6 +147,9 @@ pub fn notify_near(alerts: &[Warning]) {
         let Some(category) = category(warning) else {
             continue;
         };
+        if !near_points(warning, &filter.points) {
+            continue;
+        }
         // Seen ids are remembered even while muted or for a disabled family,
         // so turning a switch back on does not replay everything already
         // nearby.
@@ -154,9 +157,6 @@ pub fn notify_near(alerts: &[Warning]) {
             continue;
         }
         if now < armed || !filter.category_enabled(category) {
-            continue;
-        }
-        if !near_points(warning, &filter.points) {
             continue;
         }
         fresh.push(warning.clone());
@@ -792,7 +792,11 @@ fn synthesize_piper(text: &str, voice: &Voice, wav: &Path) -> bool {
                 let _ = stdin.write_all(b"\n");
             }
             match child.wait() {
-                Ok(status) if status.success() && wav.is_file() => return true,
+                Ok(status)
+                    if status.success() && wav.metadata().is_ok_and(|meta| meta.len() > 100) =>
+                {
+                    return true;
+                }
                 Ok(status) => log::debug!("voice: {program:?} exited with {status}"),
                 Err(e) => log::debug!("voice: {program:?}: {e}"),
             }
@@ -800,11 +804,13 @@ fn synthesize_piper(text: &str, voice: &Voice, wav: &Path) -> bool {
 
         #[cfg(not(windows))]
         {
-            // The bundled C++ Piper reads text from stdin (like the Windows
-            // build); the Python piper-tts wrapper only renders a short
-            // fragment from a pipe and takes the text as an argument. Our
-            // bundled programs are absolute paths.
-            if Path::new(&program).is_absolute() {
+            // The C++ Piper binary (bundled or system `piper`) reads text from
+            // stdin; the Python `piper-tts` wrapper only renders a short
+            // fragment from a pipe and expects text as a positional argument.
+            let is_python_wrapper = Path::new(&program)
+                .file_name()
+                .is_some_and(|name| name == "piper-tts");
+            if !is_python_wrapper {
                 use std::io::Write;
 
                 command.stdin(std::process::Stdio::piped());
@@ -816,14 +822,24 @@ fn synthesize_piper(text: &str, voice: &Voice, wav: &Path) -> bool {
                     let _ = stdin.write_all(b"\n");
                 }
                 match child.wait() {
-                    Ok(status) if status.success() && wav.is_file() => return true,
+                    Ok(status)
+                        if status.success()
+                            && wav.metadata().is_ok_and(|meta| meta.len() > 100) =>
+                    {
+                        return true;
+                    }
                     Ok(status) => log::debug!("voice: {program:?} exited with {status}"),
                     Err(e) => log::debug!("voice: {program:?}: {e}"),
                 }
             } else {
                 command.arg(text).stdin(std::process::Stdio::null());
                 match command.status() {
-                    Ok(status) if status.success() && wav.is_file() => return true,
+                    Ok(status)
+                        if status.success()
+                            && wav.metadata().is_ok_and(|meta| meta.len() > 100) =>
+                    {
+                        return true;
+                    }
                     Ok(status) => log::debug!("voice: {program:?} exited with {status}"),
                     Err(e) => log::debug!("voice: {program:?}: {e}"),
                 }

@@ -83,26 +83,27 @@ const ANCESTOR_MAX_LEVELS: usize = 3;
 /// concurrency across all worker threads, and carries the rate-limit pause.
 /// Disk-cache reads never touch it.
 struct NetGate {
-    last_start: std::sync::Mutex<Instant>,
-    paused_until: std::sync::Mutex<Instant>,
+    last_start: std::sync::Mutex<Option<Instant>>,
+    paused_until: std::sync::Mutex<Option<Instant>>,
     active: std::sync::atomic::AtomicUsize,
 }
 
 impl NetGate {
     fn new() -> Self {
-        let past = Instant::now() - Duration::from_secs(3600);
         Self {
-            last_start: std::sync::Mutex::new(past),
-            paused_until: std::sync::Mutex::new(past),
+            last_start: std::sync::Mutex::new(None),
+            paused_until: std::sync::Mutex::new(None),
             active: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
     /// Wait for a network slot + spacing. `Err(())` means a rate-limit pause is in
-    /// rate-limit pause — caller should skip the network entirely.
+    /// effect — caller should skip the network entirely.
     fn enter(&self) -> Result<NetSlot<'_>, ()> {
         use std::sync::atomic::Ordering;
-        if Instant::now() < *self.paused_until.lock().unwrap_or_else(|e| e.into_inner()) {
+        if let Some(until) = *self.paused_until.lock().unwrap_or_else(|e| e.into_inner())
+            && Instant::now() < until
+        {
             return Err(());
         }
         // Concurrency cap.
@@ -116,21 +117,33 @@ impl NetGate {
         // Start-of-request spacing.
         loop {
             let mut last = self.last_start.lock().unwrap_or_else(|e| e.into_inner());
-            let elapsed = last.elapsed();
-            if elapsed >= NET_SPACING {
-                *last = Instant::now();
-                break;
-            }
-            let wait = NET_SPACING - elapsed;
+            let wait = match *last {
+                Some(prev) => {
+                    let elapsed = prev.elapsed();
+                    if elapsed >= NET_SPACING {
+                        *last = Some(Instant::now());
+                        None
+                    } else {
+                        Some(NET_SPACING - elapsed)
+                    }
+                }
+                None => {
+                    *last = Some(Instant::now());
+                    None
+                }
+            };
             drop(last);
-            std::thread::sleep(wait);
+            match wait {
+                None => break,
+                Some(w) => std::thread::sleep(w),
+            }
         }
         Ok(NetSlot { gate: self })
     }
 
     fn pause(&self) {
         let mut p = self.paused_until.lock().unwrap_or_else(|e| e.into_inner());
-        *p = Instant::now() + RATE_LIMIT_PAUSE;
+        *p = Some(Instant::now() + RATE_LIMIT_PAUSE);
     }
 }
 
@@ -374,12 +387,19 @@ fn decode_tile(bytes: &[u8]) -> Option<egui::ColorImage> {
         let out_l = 0.025 + 0.55 * inv + 0.35 * ink * ink;
         // Gain toward the source hue: scale the original channel by how far
         // the target luminance moved, so tints (blue water, green land) survive.
-        let scale = if l > 0.001 { out_l / l } else { out_l };
-        let ch = |c: u8| -> u8 {
-            let v = (c as f32 * scale).round();
-            v.clamp(0.0, 255.0) as u8
+        // Pure-black ink (l <= 0.001) has no hue to preserve and must lift
+        // directly to out_l instead of multiplying 0 * scale = 0.
+        let (sr, sg, sb) = if l > 0.001 {
+            let scale = out_l / l;
+            let ch = |c: u8| -> u8 {
+                let v = (c as f32 * scale).round();
+                v.clamp(0.0, 255.0) as u8
+            };
+            (ch(r), ch(g), ch(b))
+        } else {
+            let v = (out_l * 255.0).round().clamp(0.0, 255.0) as u8;
+            (v, v, v)
         };
-        let (sr, sg, sb) = (ch(r), ch(g), ch(b));
         // Desaturate 55% toward the scaled luminance: RadarScope's basemap is
         // essentially monochrome gray-on-black.
         let gray = (0.2126 * sr as f32 + 0.7152 * sg as f32 + 0.0722 * sb as f32).round();
@@ -780,7 +800,12 @@ impl TileLayer {
         let now = Instant::now();
         self.failed.retain(|key, at| {
             if now.duration_since(*at) >= FAILED_RETRY {
-                self.queue.push_back(*key);
+                if self.client.is_some()
+                    && self.textures.peek(key).is_none()
+                    && self.pending.insert(*key)
+                {
+                    self.queue.push_back(*key);
+                }
                 false
             } else {
                 true
@@ -884,7 +909,12 @@ impl TileLayer {
         let now = Instant::now();
         self.failed.retain(|key, at| {
             if now.duration_since(*at) >= FAILED_RETRY {
-                self.queue.push_back(*key);
+                if self.client.is_some()
+                    && self.textures.peek(key).is_none()
+                    && self.pending.insert(*key)
+                {
+                    self.queue.push_back(*key);
+                }
                 false
             } else {
                 true

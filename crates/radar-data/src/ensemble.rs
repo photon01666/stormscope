@@ -104,18 +104,19 @@ impl EnsembleSource {
         let hourly = v
             .get("hourly")
             .context("ensemble response had no hourly block")?;
-        let times = hourly
+        let indexed_times = hourly
             .get("time")
             .and_then(Value::as_array)
             .context("ensemble response had no time array")?
             .iter()
-            .filter_map(|t| {
+            .enumerate()
+            .filter_map(|(i, t)| {
                 t.as_str()
                     .and_then(|s| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").ok())
-                    .map(|dt| dt.and_utc())
+                    .map(|dt| (i, dt.and_utc()))
             })
             .collect::<Vec<_>>();
-        if times.is_empty() {
+        if indexed_times.is_empty() {
             bail!("ensemble response had no usable times");
         }
         let prefix = format!("{var}_member");
@@ -133,15 +134,23 @@ impl EnsembleSource {
             let Some(values) = obj.get(&key).and_then(Value::as_array) else {
                 continue;
             };
-            let row = times
+            let row = indexed_times
                 .iter()
-                .enumerate()
-                .map(|(i, _)| values.get(i).and_then(Value::as_f64).unwrap_or(f64::NAN))
+                .map(|(orig_idx, _)| {
+                    values
+                        .get(*orig_idx)
+                        .and_then(Value::as_f64)
+                        .unwrap_or(f64::NAN)
+                })
                 .collect::<Vec<_>>();
             if row.iter().any(|v| v.is_finite()) {
                 members.push(row);
             }
         }
+        let times = indexed_times
+            .into_iter()
+            .map(|(_, dt)| dt)
+            .collect::<Vec<_>>();
         if members.is_empty() {
             bail!("ensemble response contained no member series");
         }

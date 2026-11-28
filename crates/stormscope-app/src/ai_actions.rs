@@ -83,8 +83,7 @@ impl MapAction {
     }
 
     fn touches_3d(&self) -> bool {
-        self.pane.is_some()
-            || self.view3d_yaw.is_some()
+        self.view3d_yaw.is_some()
             || self.view3d_pitch.is_some()
             || self.view3d_dist_km.is_some()
             || self.view3d_ve.is_some()
@@ -202,7 +201,13 @@ pub fn split_reply(
 fn strip_directive<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
     let lower_prefix = prefix.to_ascii_lowercase();
     let head = line.get(..prefix.len())?.to_ascii_lowercase();
-    (head == lower_prefix).then(|| &line[prefix.len()..])
+    if head != lower_prefix {
+        return None;
+    }
+    let rest = &line[prefix.len()..];
+    // Require a JSON object payload so ordinary prose lines starting with
+    // "Look:" / "Data:" / "Map:" are not discarded.
+    rest.trim_start().starts_with('{').then_some(rest)
 }
 
 /// Apply a manoeuvre to the app state and return a one-line summary for the
@@ -211,22 +216,24 @@ pub fn apply(action: &MapAction, state: &mut AppState) -> String {
     if action.is_empty() {
         return String::new();
     }
-    state.ai_view_before = Some(AiViewSaved {
-        center_lat: state.view.center_lat,
-        center_lon: state.view.center_lon,
-        zoom: state.view.zoom,
-        moment: state.moment,
-        tilt_deg: state.tilt_deg,
-        view3d_open: state.view3d_open,
-        pane_max: state.pane_max,
-        view3d_yaw: state.view3d_yaw,
-        view3d_pitch: state.view3d_pitch,
-        view3d_dist_km: state.view3d_dist_km,
-        view3d_ve: state.view3d_ve,
-        view3d_section: state.view3d_section,
-        view3d_section_az: state.view3d_section_az,
-        show_melting_layer: state.show_melting_layer,
-    });
+    if state.ai_view_before.is_none() {
+        state.ai_view_before = Some(AiViewSaved {
+            center_lat: state.view.center_lat,
+            center_lon: state.view.center_lon,
+            zoom: state.view.zoom,
+            moment: state.moment,
+            tilt_deg: state.tilt_deg,
+            view3d_open: state.view3d_open,
+            pane_max: state.pane_max,
+            view3d_yaw: state.view3d_yaw,
+            view3d_pitch: state.view3d_pitch,
+            view3d_dist_km: state.view3d_dist_km,
+            view3d_ve: state.view3d_ve,
+            view3d_section: state.view3d_section,
+            view3d_section_az: state.view3d_section_az,
+            show_melting_layer: state.show_melting_layer,
+        });
+    }
     state.ai_view_restore_at =
         Some(std::time::Instant::now() + std::time::Duration::from_secs(60 * 60));
 
@@ -410,7 +417,7 @@ fn moment_for(name: &str) -> Option<Moment> {
         "KDP" | "SPECIFICDIFFERENTIALPHASE" => Moment::SpecificDifferentialPhase,
         "CC" | "CORRELATIONCOEFFICIENT" => Moment::CorrelationCoefficient,
         "VIL" => Moment::Vil,
-        "TOPS" | "ECHOTops" | "ECHOTOP" => Moment::EchoTops,
+        "TOPS" | "ECHOTOPS" | "ECHOTOP" => Moment::EchoTops,
         "MEHS" | "MESH" | "HAIL" => Moment::Mesh,
         "SRM" | "STORMRELATIVEVELOCITY" => Moment::StormRelativeVelocity,
         "HCA" | "HYDROMETEOR" => Moment::Hydrometeor,

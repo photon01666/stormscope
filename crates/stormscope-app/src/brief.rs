@@ -698,14 +698,20 @@ pub fn build(input: &BriefInputs<'_>) -> Brief {
 
     if let Some(qpe) = input.qpe {
         if let Some(near) = qpe.last() {
+            let is_ffg = near.product.is_ffg();
+            let sample_qpe = |lat: f64, lon: f64| -> Option<f32> {
+                qpe.iter()
+                    .rev()
+                    .find_map(|m| mosaic_value_at(m, lat, lon).filter(|v| !is_ffg || *v > 0.0))
+            };
             let mut samples: Vec<Value> = Vec::new();
             if let Some((lat, lon)) = input.gps_fix {
-                if let Some(mm) = mosaic_value_at(near, lat, lon) {
+                if let Some(mm) = sample_qpe(lat, lon) {
                     samples.push(json!({"label": "GPS", "lat": round4(lat), "lon": round4(lon), "inches": round2(mm / 25.4)}));
                 }
             }
             for marker in input.markers.iter().take(12) {
-                if let Some(mm) = mosaic_value_at(near, marker.lat, marker.lon) {
+                if let Some(mm) = sample_qpe(marker.lat, marker.lon) {
                     samples.push(json!({"label": marker.display(), "lat": round4(marker.lat), "lon": round4(marker.lon), "inches": round2(mm / 25.4)}));
                 }
             }
@@ -761,15 +767,21 @@ pub fn build(input: &BriefInputs<'_>) -> Brief {
     }
 
     if let Some(field) = input.model_field {
+        let format_value = |v: f32| match field.kind {
+            radar_data::HrrrFieldKind::Qpf => (f64::from(v) / 25.4 * 100.0).round() / 100.0,
+            radar_data::HrrrFieldKind::Cape | radar_data::HrrrFieldKind::Shear => {
+                round1(f64::from(v))
+            }
+        };
         let mut samples: Vec<Value> = Vec::new();
         if let Some((lat, lon)) = input.gps_fix {
             if let Some(v) = model_field_at(field, lat, lon) {
-                samples.push(json!({"label": "GPS", "lat": round4(lat), "lon": round4(lon), "value": round1(v as f64)}));
+                samples.push(json!({"label": "GPS", "lat": round4(lat), "lon": round4(lon), "value": format_value(v)}));
             }
         }
         for marker in input.markers.iter().take(12) {
             if let Some(v) = model_field_at(field, marker.lat, marker.lon) {
-                samples.push(json!({"label": marker.display(), "lat": round4(marker.lat), "lon": round4(marker.lon), "value": round1(v as f64)}));
+                samples.push(json!({"label": marker.display(), "lat": round4(marker.lat), "lon": round4(marker.lon), "value": format_value(v)}));
             }
         }
         let unit = match field.kind {
@@ -851,16 +863,26 @@ pub fn build(input: &BriefInputs<'_>) -> Brief {
 
     // Warnings that are in effect and close to the radar, for situational
     // awareness the per-marker filter may have excluded.
-    let mut near: Vec<&radar_core::warnings::Warning> = input
+    let mut near: Vec<(f64, &radar_core::warnings::Warning)> = input
         .alerts
         .iter()
-        .filter(|w| w.expires > input.now && w.centroid().is_some())
+        .filter(|w| w.expires > input.now)
+        .filter_map(|w| {
+            let (clat, clon) = w.centroid()?;
+            let dist_mi =
+                radar_render::surface_distance_m(site.longitude, site.latitude, clon, clat)
+                    / 1609.344;
+            (dist_mi <= 250.0).then_some((dist_mi, w))
+        })
         .collect();
-    near.sort_by_key(|w| w.expires);
+    near.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.expires.cmp(&b.1.expires))
+    });
     let nearest: Vec<Value> = near
         .into_iter()
         .take(8)
-        .map(|w| {
+        .map(|(_, w)| {
             json!({
                 "event": w.event,
                 "severity": w.severity,
@@ -1105,18 +1127,28 @@ pub fn build_live(input: &LiveBriefInputs<'_>) -> Brief {
         json!(echo_regions(volume, site, input.markers, input.tracks)),
     );
 
-    let mut near: Vec<&radar_core::warnings::Warning> = input
+    let mut near: Vec<(f64, &radar_core::warnings::Warning)> = input
         .alerts
         .iter()
-        .filter(|w| w.expires > input.now && w.centroid().is_some())
+        .filter(|w| w.expires > input.now)
+        .filter_map(|w| {
+            let (clat, clon) = w.centroid()?;
+            let dist_mi =
+                radar_render::surface_distance_m(site.longitude, site.latitude, clon, clat)
+                    / 1609.344;
+            (dist_mi <= 250.0).then_some((dist_mi, w))
+        })
         .collect();
-    near.sort_by_key(|w| w.expires);
+    near.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.expires.cmp(&b.1.expires))
+    });
     root.insert(
         "warnings_near_radar".into(),
         json!(
             near.into_iter()
                 .take(8)
-                .map(|w| json!({
+                .map(|(_, w)| json!({
                     "event": w.event,
                     "severity": w.severity,
                     "expires_in_min": (w.expires - input.now).num_minutes().max(0),
@@ -1839,6 +1871,9 @@ fn marker_snapshot(input: &BriefInputs<'_>, marker: &MapMarker, index: usize) ->
     // Warnings: containing the marker first, then nearby ones.
     let mut warnings: Vec<(bool, i64, Value)> = Vec::new();
     for warning in input.alerts {
+        if warning.expires <= input.now {
+            continue;
+        }
         let contains = warning
             .polygon
             .as_ref()
@@ -2229,7 +2264,7 @@ fn radar_column(volume: &Volume, bearing: f32, range_km: f32, include_winter: bo
     let y_km = range_km * bearing.to_radians().cos();
     let mut profile: Vec<(u32, f32)> = Vec::new();
     for kft in [1u32, 3, 5, 8, 12, 16, 20, 25, 30] {
-        let z_km = kft as f32 * 0.0003048;
+        let z_km = kft as f32 * 0.3048;
         if let Some(v) = sampler.sample(x_km, y_km, z_km).filter(|v| *v >= 0.0) {
             profile.push((kft, round(v)));
         }
@@ -2318,12 +2353,22 @@ fn goes_at(
     lat: f64,
     lon: f64,
 ) -> Option<Value> {
+    if !(lat.is_finite() && lon.is_finite()) {
+        return None;
+    }
     for image in images?.iter().rev() {
-        if lon < image.west || lon > image.east || lat < image.south || lat > image.north {
+        if image.width == 0
+            || image.height == 0
+            || !(image.east > image.west && image.north > image.south)
+            || lon < image.west
+            || lon > image.east
+            || lat < image.south
+            || lat > image.north
+        {
             continue;
         }
-        let fx = (lon - image.west) / (image.east - image.west) * (image.width as f64 - 1.0);
-        let fy = (image.north - lat) / (image.north - image.south) * (image.height as f64 - 1.0);
+        let fx = (lon - image.west) / (image.east - image.west) * (image.width - 1) as f64;
+        let fy = (image.north - lat) / (image.north - image.south) * (image.height - 1) as f64;
         let x = (fx.round() as isize).clamp(0, image.width as isize - 1) as usize;
         let y = (fy.round() as isize).clamp(0, image.height as isize - 1) as usize;
         let i = (y * image.width + x) * 4;
@@ -2349,13 +2394,22 @@ fn mrms_at(
     lat: f64,
     lon: f64,
 ) -> Option<(f32, String)> {
+    if !(lat.is_finite() && lon.is_finite()) {
+        return None;
+    }
     for mosaic in mosaics?.iter().rev() {
-        if lon < mosaic.west || lon > mosaic.east || lat < mosaic.south || lat > mosaic.north {
+        if mosaic.width == 0
+            || mosaic.height == 0
+            || !(mosaic.east > mosaic.west && mosaic.north > mosaic.south)
+            || lon < mosaic.west
+            || lon > mosaic.east
+            || lat < mosaic.south
+            || lat > mosaic.north
+        {
             continue;
         }
-        let fx = (lon - mosaic.west) / (mosaic.east - mosaic.west) * (mosaic.width as f64 - 1.0);
-        let fy =
-            (mosaic.north - lat) / (mosaic.north - mosaic.south) * (mosaic.height as f64 - 1.0);
+        let fx = (lon - mosaic.west) / (mosaic.east - mosaic.west) * (mosaic.width - 1) as f64;
+        let fy = (mosaic.north - lat) / (mosaic.north - mosaic.south) * (mosaic.height - 1) as f64;
         let x = (fx.round() as isize).clamp(0, mosaic.width as isize - 1) as usize;
         let y = (fy.round() as isize).clamp(0, mosaic.height as isize - 1) as usize;
         let Some(&value) = mosaic.values.get(y * mosaic.width + x) else {
@@ -2379,7 +2433,15 @@ fn mrms_at(
 /// warning/MCD still carries an explicit motion.
 fn motion_from_text(text: &str) -> Value {
     let lower = text.to_ascii_lowercase();
-    const DIRECTIONS: [&str; 8] = [
+    const DIRECTIONS: [&str; 16] = [
+        "north-northeast",
+        "north-northwest",
+        "south-southeast",
+        "south-southwest",
+        "east-northeast",
+        "east-southeast",
+        "west-northwest",
+        "west-southwest",
         "northeast",
         "northwest",
         "southeast",
@@ -2389,28 +2451,42 @@ fn motion_from_text(text: &str) -> Value {
         "east",
         "west",
     ];
-    for direction in DIRECTIONS {
-        let Some(pos) = lower.find(&format!("moving {direction}")) else {
+    let mut search_from = 0;
+    while let Some(rel) = lower[search_from..].find("moving ") {
+        let after_moving = &lower[search_from + rel + "moving ".len()..];
+        search_from += rel + "moving ".len();
+        let Some(direction) = DIRECTIONS.iter().copied().find(|dir| {
+            after_moving.starts_with(dir)
+                && after_moving
+                    .as_bytes()
+                    .get(dir.len())
+                    .is_none_or(|b| !b.is_ascii_alphabetic() && *b != b'-')
+        }) else {
             continue;
         };
-        let tail = &lower[pos + "moving ".len() + direction.len()..];
-        let Some(at) = tail.find(" at ") else {
+        let tail = after_moving[direction.len()..].trim_start_matches([',', ' ', '\t']);
+        let Some(after) = tail.strip_prefix("at ") else {
             continue;
         };
-        let after = tail[at + 4..].trim_start();
         let mut words = after.split_whitespace();
-        let number = words
+        let Some(speed) = words
             .next()
-            .map(|w| w.trim_end_matches(','))
-            .and_then(|w| w.parse::<f64>().ok());
-        let Some(speed) = number else {
+            .map(|w| w.trim_end_matches([',', '.']))
+            .and_then(|w| w.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0 && *v < 200.0)
+        else {
             continue;
         };
-        let unit = words.next().unwrap_or("");
-        let speed_mph = if unit.starts_with("kt") || unit.starts_with("knot") {
+        let unit = words
+            .next()
+            .unwrap_or("")
+            .trim_end_matches([',', '.', ';', ')']);
+        let speed_mph = if unit == "kt" || unit == "kts" || unit == "knot" || unit == "knots" {
             speed * 1.150_78
-        } else {
+        } else if unit == "mph" || unit.starts_with("mile") {
             speed
+        } else {
+            continue;
         };
         return json!({
             "direction": direction,
@@ -2437,14 +2513,22 @@ fn spc_for_point(
         let mut contained = false;
         let mut min_mi = f64::MAX;
         for polygon in &feature.polygons {
-            for ring in polygon {
-                if ring.len() < 2 {
-                    continue;
-                }
-                if ring_contains(ring, lon, lat) {
+            let Some(outer) = polygon.first() else {
+                continue;
+            };
+            if outer.len() >= 3 {
+                let in_outer = ring_contains(outer, lon, lat);
+                let in_hole = polygon[1..]
+                    .iter()
+                    .any(|hole| hole.len() >= 3 && ring_contains(hole, lon, lat));
+                if in_outer && !in_hole {
                     contained = true;
                 }
-                min_mi = min_mi.min(ring_distance_mi(ring, lon, lat));
+            }
+            for ring in polygon {
+                if ring.len() >= 2 {
+                    min_mi = min_mi.min(ring_distance_mi(ring, lon, lat));
+                }
             }
         }
         if contained && inside.is_none_or(|best| feature.dn > best.dn) {
@@ -2493,49 +2577,72 @@ fn ring_distance_mi(ring: &[(f64, f64)], lon: f64, lat: f64) -> f64 {
 }
 
 /// Rough polygon area (shoelace in the local tangent plane), square miles.
+fn ring_area_sq_mi(ring: &[(f64, f64)]) -> f64 {
+    if ring.len() < 3 {
+        return 0.0;
+    }
+    let lat0 = ring.iter().map(|p| p.1).sum::<f64>() / ring.len() as f64;
+    let cos = lat0.to_radians().cos().max(0.2);
+    let mut area = 0.0;
+    for i in 0..ring.len() {
+        let a = ring[i];
+        let b = ring[(i + 1) % ring.len()];
+        let (x0, y0) = (a.0 * 111.32 * cos, a.1 * 110.574);
+        let (x1, y1) = (b.0 * 111.32 * cos, b.1 * 110.574);
+        area += x0 * y1 - x1 * y0;
+    }
+    area.abs() * 0.5 * 0.386_102 // km² -> mi²
+}
+
 fn outlook_area_sq_mi(feature: &radar_core::outlooks::OutlookFeature) -> f64 {
     let mut total = 0.0;
     for polygon in &feature.polygons {
-        let Some(ring) = polygon.first() else {
+        let Some(outer) = polygon.first() else {
             continue;
         };
-        if ring.len() < 3 {
-            continue;
-        }
-        let lat0 = ring.iter().map(|p| p.1).sum::<f64>() / ring.len() as f64;
-        let cos = lat0.to_radians().cos().max(0.2);
-        let mut area = 0.0;
-        for pair in ring.windows(2) {
-            let (x0, y0) = (pair[0].0 * 111.32 * cos, pair[0].1 * 110.574);
-            let (x1, y1) = (pair[1].0 * 111.32 * cos, pair[1].1 * 110.574);
-            area += x0 * y1 - x1 * y0;
-        }
-        total += area.abs() * 0.5 * 0.386_102; // km² -> mi²
+        let outer_area = ring_area_sq_mi(outer);
+        let holes_area: f64 = polygon[1..].iter().map(|h| ring_area_sq_mi(h)).sum();
+        total += (outer_area - holes_area).max(0.0);
     }
     total
 }
 
 fn model_field_at(field: &radar_data::HrrrField, lat: f64, lon: f64) -> Option<f32> {
-    if lat > field.north || lat < field.south || lon < field.west || lon > field.east {
+    if !(lat.is_finite() && lon.is_finite())
+        || field.width == 0
+        || field.height == 0
+        || !(field.east > field.west && field.north > field.south)
+        || lat > field.north
+        || lat < field.south
+        || lon < field.west
+        || lon > field.east
+    {
         return None;
     }
     let mx0 = 6_378_137.0 * field.west.to_radians();
     let mx1 = 6_378_137.0 * field.east.to_radians();
     let my0 = 6_378_137.0
-        * (std::f64::consts::PI / 4.0 + field.south.to_radians() / 2.0)
+        * (std::f64::consts::PI / 4.0
+            + field.south.clamp(-85.051129, 85.051129).to_radians() / 2.0)
             .tan()
             .ln();
     let my1 = 6_378_137.0
-        * (std::f64::consts::PI / 4.0 + field.north.to_radians() / 2.0)
+        * (std::f64::consts::PI / 4.0
+            + field.north.clamp(-85.051129, 85.051129).to_radians() / 2.0)
             .tan()
             .ln();
     let mx = 6_378_137.0 * lon.to_radians();
     let my = 6_378_137.0
-        * (std::f64::consts::PI / 4.0 + lat.to_radians() / 2.0)
+        * (std::f64::consts::PI / 4.0 + lat.clamp(-85.051129, 85.051129).to_radians() / 2.0)
             .tan()
             .ln();
-    let x = ((mx - mx0) / (mx1 - mx0) * (field.width - 1) as f64).round() as usize;
-    let y = ((my1 - my) / (my1 - my0) * (field.height - 1) as f64).round() as usize;
+    if !(mx1 > mx0 && my1 > my0) {
+        return None;
+    }
+    let x =
+        (((mx - mx0) / (mx1 - mx0)).clamp(0.0, 1.0) * (field.width - 1) as f64).round() as usize;
+    let y =
+        (((my1 - my) / (my1 - my0)).clamp(0.0, 1.0) * (field.height - 1) as f64).round() as usize;
     field
         .values
         .get(y * field.width + x)
@@ -2544,12 +2651,14 @@ fn model_field_at(field: &radar_data::HrrrField, lat: f64, lon: f64) -> Option<f
 }
 
 fn mosaic_value_at(m: &radar_data::mrms::Mosaic, lat: f64, lon: f64) -> Option<f32> {
-    if lat > m.north
+    if !(lat.is_finite() && lon.is_finite())
+        || lat > m.north
         || lat < m.south
         || lon < m.west
         || lon > m.east
         || m.width == 0
         || m.height == 0
+        || !(m.east > m.west && m.north > m.south)
     {
         return None;
     }
@@ -2557,7 +2666,10 @@ fn mosaic_value_at(m: &radar_data::mrms::Mosaic, lat: f64, lon: f64) -> Option<f
     let v = ((m.north - lat) / (m.north - m.south)).clamp(0.0, 1.0) * (m.height - 1) as f64;
     let x = u.round() as usize;
     let y = v.round() as usize;
-    m.values.get(y * m.width + x).copied()
+    m.values
+        .get(y * m.width + x)
+        .copied()
+        .filter(|val| val.is_finite() && *val >= 0.0)
 }
 
 fn c_to_f(c: f32) -> f32 {

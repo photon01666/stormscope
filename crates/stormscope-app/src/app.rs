@@ -140,6 +140,8 @@ pub enum DataMsg {
     Mcds(Vec<radar_data::mcds::Mcd>),
     /// NWS gridpoint forecast for a requested point.
     Forecast(radar_core::forecast::Forecast),
+    /// NWS forecast fetch failed.
+    ForecastError(String),
     /// Latest observation from the nearest reporting station and the point
     /// it was requested for.
     Observation {
@@ -154,9 +156,15 @@ pub enum DataMsg {
     /// Sounding fetch failed.
     SoundingError(String),
     /// Terrain grid for beam-blockage masking.
-    Terrain(std::sync::Arc<radar_core::terrain::TerrainGrid>),
+    Terrain {
+        site: String,
+        grid: std::sync::Arc<radar_core::terrain::TerrainGrid>,
+    },
     /// Terrain fetch failed.
-    TerrainError(String),
+    TerrainError {
+        site: String,
+        error: String,
+    },
     /// HRRR point forecast profiles.
     Hrrr(radar_data::SoundingSeries),
     /// HRRR profile fetch failed.
@@ -214,9 +222,23 @@ pub enum DataMsg {
     Outlook(radar_core::outlooks::Outlook),
     /// WPC Winter Storm Severity Index layers for the selected components
     /// and period.
-    Wpc(Vec<radar_core::wssi::WssiLayer>),
+    Wpc {
+        period: radar_core::wssi::WssiPeriod,
+        layers: Vec<radar_core::wssi::WssiLayer>,
+    },
+    /// WPC WSSI fetch failed for all requested components.
+    WpcError {
+        period: radar_core::wssi::WssiPeriod,
+        error: String,
+    },
     /// WPC probabilistic winter precipitation amount/probability layer.
     Pwpf(radar_core::pwpf::PwpfLayer),
+    /// WPC PWPF fetch failed.
+    PwpfError {
+        product: radar_core::pwpf::PwpfProduct,
+        day: radar_core::pwpf::PwpfDay,
+        error: String,
+    },
     /// Current surface conditions at the watched points for automatic winter
     /// mode. The error string is log/status text, not a UI modal.
     WinterCheck(Result<Vec<radar_data::WinterPointCheck>, String>),
@@ -246,6 +268,10 @@ pub enum DataMsg {
         key: u64,
         volume: Arc<radar_core::Volume>,
     },
+    /// The volume had no velocity data to derive SRM from.
+    SrmUnavailable {
+        key: u64,
+    },
     /// The newest MRMS multi-radar composite: the CONUS-wide image plus the
     /// sharp window around the radar.
     Mrms {
@@ -261,20 +287,27 @@ pub enum DataMsg {
     /// GOES satellite frames (GIBS WMS images): CONUS-wide and the sharp
     /// window around the radar.
     Goes {
+        layer: radar_data::goes::GoesLayer,
+        west_satellite: bool,
         images: Vec<Arc<radar_data::goes::GoesImage>>,
     },
     /// A new HRRR FutureCast run: its init time, box and frame plan. Frames
     /// follow one by one so the first one appears while the rest download.
     FuturecastRun {
+        req_id: u64,
         init: chrono::DateTime<chrono::Utc>,
         bbox: [f64; 4],
         frames: Vec<radar_data::futurecast::FrameInfo>,
         extended: bool,
     },
     /// One decoded HRRR simulated-reflectivity frame.
-    FuturecastFrame(Arc<radar_data::futurecast::Frame>),
+    FuturecastFrame {
+        req_id: u64,
+        frame: Arc<radar_data::futurecast::Frame>,
+    },
     /// The FutureCast fetch finished (possibly with a partial set of frames).
     FuturecastDone {
+        req_id: u64,
         received: usize,
         total: usize,
         error: Option<String>,
@@ -425,6 +458,7 @@ pub enum DataCmd {
     /// Fetch the complete HRRR FutureCast run for a box: latest 18-hour
     /// cycle, or the 48-hour extended cycle.
     LoadFuturecast {
+        req_id: u64,
         bbox: [f64; 4],
         extended: bool,
     },
@@ -485,7 +519,11 @@ pub enum DataCmd {
     /// Fetch the HRRR 500 mb wind/height run.
     LoadMidLevel,
     /// Fetch terrain around a radar site for beam-blockage masking.
-    LoadTerrain(f64, f64),
+    LoadTerrain {
+        site: String,
+        lat: f64,
+        lon: f64,
+    },
     /// Fetch HRRR point profiles for a coordinate.
     LoadHrrr(f64, f64),
     /// Fetch the forecaster discussion text for a day (1..=3).
@@ -617,6 +655,8 @@ pub struct StormApp {
     pub midlevel_tex: Vec<(usize, egui::TextureHandle)>,
     /// Cached FutureCast textures, keyed by frame Arc identity.
     pub futurecast_tex: Vec<(usize, egui::TextureHandle)>,
+    /// Monotonic id for the active FutureCast request so stale replies are ignored.
+    pub futurecast_req_id: u64,
     /// Cached YouTube thumbnail textures, keyed by video id.
     pub youtube_tex: Vec<(String, egui::TextureHandle)>,
     /// Native child WebView embedded over the in-app video window.
@@ -723,6 +763,9 @@ pub struct StormApp {
     /// True for a secondary full-featured radar pane. Secondary apps never
     /// draw app-wide windows or run primary-only startup side effects.
     pub is_secondary: bool,
+    /// Slot index (`0..`) for a secondary pane, or `None` for pane 1. Used to
+    /// salt per-pane egui window IDs so secondary popups never collide.
+    pub pane_slot: Option<usize>,
     /// Full independent radar apps for secondary panes (desktop up to three,
     /// Android one). Each owns its own data thread, ring, map and warnings.
     pub pane_apps: Vec<Option<Box<StormApp>>>,
@@ -775,6 +818,10 @@ pub struct RadarTex {
     pub oy: f64,
     /// Zoom at raster time (translation is only valid at equal zoom).
     pub zoom: f64,
+    /// Viewport size (points) at raster time, so stale-frame scaling stays
+    /// georeferenced across window resizes or pane splits.
+    pub width_px: f32,
+    pub height_px: f32,
 }
 
 /// Mutable shared state the coordinator thread writes and the UI reads.
@@ -912,11 +959,12 @@ impl StormApp {
             radar_tex: None,
             pane_radar_tex: vec![None, None, None],
             pane_radar_buf: vec![Vec::new(), Vec::new(), Vec::new()],
-            pane_last_raster: vec![
-                std::time::Instant::now() - std::time::Duration::from_secs(5),
-                std::time::Instant::now() - std::time::Duration::from_secs(5),
-                std::time::Instant::now() - std::time::Duration::from_secs(5),
-            ],
+            pane_last_raster: {
+                let ago = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(5))
+                    .unwrap_or_else(std::time::Instant::now);
+                vec![ago, ago, ago]
+            },
             pane_drag_start: None,
             radar_geom: None,
             radar_buf: Vec::new(),
@@ -933,6 +981,7 @@ impl StormApp {
             level3_tex: Vec::new(),
             midlevel_tex: Vec::new(),
             futurecast_tex: Vec::new(),
+            futurecast_req_id: 0,
             youtube_tex: Vec::new(),
             #[cfg(not(target_os = "android"))]
             video_embed: crate::video_embed::VideoEmbed::new(cc),
@@ -947,7 +996,9 @@ impl StormApp {
             view3d: None,
             map_rect_at: None,
             view3d_rect_at: None,
-            view3d_interact_at: std::time::Instant::now() - std::time::Duration::from_secs(60),
+            view3d_interact_at: std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(60))
+                .unwrap_or_else(std::time::Instant::now),
             top_badge_hovered: None,
             map_alert_cycle: None,
             frame_count: 0,
@@ -981,6 +1032,7 @@ impl StormApp {
             map_drag_start: None,
             live_ai: crate::live_ai::LiveAi::default(),
             is_secondary: false,
+            pane_slot: None,
             pane_apps: Vec::new(),
             auto_winter_mode: true,
             auto_winter_check: None,
@@ -1063,11 +1115,12 @@ impl StormApp {
             radar_tex: None,
             pane_radar_tex: vec![None, None, None],
             pane_radar_buf: vec![Vec::new(), Vec::new(), Vec::new()],
-            pane_last_raster: vec![
-                std::time::Instant::now() - std::time::Duration::from_secs(5),
-                std::time::Instant::now() - std::time::Duration::from_secs(5),
-                std::time::Instant::now() - std::time::Duration::from_secs(5),
-            ],
+            pane_last_raster: {
+                let ago = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(5))
+                    .unwrap_or_else(std::time::Instant::now);
+                vec![ago, ago, ago]
+            },
             pane_drag_start: None,
             radar_geom: None,
             radar_buf: Vec::new(),
@@ -1084,6 +1137,7 @@ impl StormApp {
             level3_tex: Vec::new(),
             midlevel_tex: Vec::new(),
             futurecast_tex: Vec::new(),
+            futurecast_req_id: 0,
             youtube_tex: Vec::new(),
             #[cfg(not(target_os = "android"))]
             video_embed: None,
@@ -1098,7 +1152,9 @@ impl StormApp {
             view3d: None,
             map_rect_at: None,
             view3d_rect_at: None,
-            view3d_interact_at: std::time::Instant::now() - std::time::Duration::from_secs(60),
+            view3d_interact_at: std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(60))
+                .unwrap_or_else(std::time::Instant::now),
             top_badge_hovered: None,
             map_alert_cycle: None,
             frame_count: 0,
@@ -1132,6 +1188,7 @@ impl StormApp {
             map_drag_start: None,
             live_ai: crate::live_ai::LiveAi::default(),
             is_secondary: true,
+            pane_slot: None,
             pane_apps: Vec::new(),
             auto_winter_mode: false,
             auto_winter_check: None,
@@ -1142,13 +1199,19 @@ impl StormApp {
             auto_winter_warm_since: None,
             winter_snapshot: None,
         };
-        if site_id != radar_core::DEFAULT_SITE {
-            let _ = app.tx.send(DataCmd::SetSite(site_id.to_string()));
-        }
-        // Touch the context once so the secondary map uses the same egui
-        // context revision and style as the primary app.
+        // The secondary data thread already starts on `site_id` (`thread_site`),
+        // so do not send a redundant `SetSite` that would double-fetch it.
         let _ = ctx;
         app
+    }
+
+    /// Per-pane egui window id so secondary panes' popups never collide with
+    /// pane 1's windows or with each other.
+    pub fn window_id(&self, base: &str) -> egui::Id {
+        match self.pane_slot {
+            Some(slot) => egui::Id::new((base, slot)),
+            None => egui::Id::new(base),
+        }
     }
 
     /// Turn FutureCast on/off. FutureCast owns the whole central map, so
@@ -1274,6 +1337,7 @@ impl StormApp {
         let site_id = self.state.site_id.clone();
         if self.state.qc_terrain_site != site_id {
             self.state.qc_terrain = None;
+            self.state.qc_terrain_pending = false;
             self.state.qc_terrain_error = None;
             self.state.qc_terrain_site = site_id.clone();
         }
@@ -1284,9 +1348,11 @@ impl StormApp {
             if let Some(site) = radar_core::sites::site(&site_id) {
                 self.state.qc_terrain_pending = true;
                 self.state.qc_terrain_error = None;
-                let _ = self
-                    .tx
-                    .send(DataCmd::LoadTerrain(site.latitude, site.longitude));
+                let _ = self.tx.send(DataCmd::LoadTerrain {
+                    site: site_id,
+                    lat: site.latitude,
+                    lon: site.longitude,
+                });
             }
         }
     }
@@ -1577,7 +1643,12 @@ impl StormApp {
             return;
         }
         log::info!("site switch: {} -> {}", self.state.site_id, id);
+        self.archive_cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.state.site_id = id.to_string();
+        self.state.mode = crate::state::Mode::Live;
+        self.state.archive_jump = None;
+        self.state.downloads_confirm = None;
         // Frames are georeferenced to the station that produced them. The
         // data thread drops them too (ClearFrames), but only after the
         // command round trip — until it lands, `current()` still returns the
@@ -1591,6 +1662,15 @@ impl StormApp {
         self.state.timeline_scrub_last_touch = None;
         self.state.timeline_scrub_pointer_down = false;
         self.state.end_resume_catchup();
+        self.state.srm_cache = None;
+        self.state.srm_pending = None;
+        self.state.srm_shown_key = None;
+        self.srm_requested_at = None;
+        self.state.qc_terrain = None;
+        self.state.qc_terrain_pending = false;
+        self.state.qc_terrain_error = None;
+        self.state.qc_terrain_site.clear();
+        self.futurecast_req_id = self.futurecast_req_id.wrapping_add(1);
         self.radar_tex = None;
         self.radar_pending = None;
         // Persist a pane 1 site change (never from a pane app: its state would
@@ -1781,7 +1861,10 @@ impl StormApp {
                     0.0
                 };
                 let (v3_renders, v3_last) = match &self.view3d {
-                    Some(v) => (v.render_count, v.render_count - self.view3d_count_seen),
+                    Some(v) => (
+                        v.render_count,
+                        v.render_count.saturating_sub(self.view3d_count_seen),
+                    ),
                     None => (0, 0),
                 };
                 self.view3d_count_seen = v3_renders;
@@ -1874,14 +1957,15 @@ impl StormApp {
                 DataMsg::Volume(v) => {
                     let site = v.meta.site_id.clone();
                     let start = v.meta.volume_start;
-                    if self.state.push_volume(v) {
+                    let pushed = self.state.push_volume(v);
+                    if pushed {
                         // The resume strip is waiting for a scan newer than
                         // the one that was on screen when the app came back.
                         self.state.note_resume_volume(start);
                     }
                     // A LOOK that needed a closer radar waits for its first
                     // volume, then runs against that volume.
-                    if self.state.ai_pending_site.as_deref() == Some(site.as_str()) {
+                    if pushed && self.state.ai_pending_site.as_deref() == Some(site.as_str()) {
                         self.state.ai_pending_site_volumes =
                             self.state.ai_pending_site_volumes.saturating_add(1);
                         if self.state.ai_pending_site_volumes < 2 {
@@ -1961,7 +2045,10 @@ impl StormApp {
                     );
                     self.announce_nearby_alerts();
                 }
-                DataMsg::Wpc(mut layers) => {
+                DataMsg::Wpc { period, mut layers } => {
+                    if period != self.state.wpc_period {
+                        continue;
+                    }
                     // Keep draw order deterministic: hazards first, overall
                     // summary last (it is the maximum of the components).
                     layers.sort_by_key(|l| {
@@ -1972,6 +2059,12 @@ impl StormApp {
                     });
                     self.state.wpc_layers = layers;
                     self.state.wpc_pending = false;
+                }
+                DataMsg::WpcError { period, error } => {
+                    if period == self.state.wpc_period {
+                        self.state.wpc_pending = false;
+                    }
+                    log::warn!("WPC WSSI: {error}");
                 }
                 DataMsg::Pwpf(layer) => {
                     // Ignore a reply for a product/day the user has already
@@ -1992,6 +2085,16 @@ impl StormApp {
                         self.state.pwpf_tex = None;
                         self.state.pwpf_pending = false;
                     }
+                }
+                DataMsg::PwpfError {
+                    product,
+                    day,
+                    error,
+                } => {
+                    if product == self.state.pwpf_product && day == self.state.pwpf_day {
+                        self.state.pwpf_pending = false;
+                    }
+                    log::warn!("WPC PWPF: {error}");
                 }
                 DataMsg::WinterCheck(result) => {
                     self.auto_winter_requested_at = None;
@@ -2165,6 +2268,7 @@ impl StormApp {
                 DataMsg::Level3Error(e) => {
                     log::warn!("N0Q Level III: {e}");
                     self.state.level3_pending = false;
+                    self.state.level3_requested_at = Some(std::time::Instant::now());
                     self.state.level3_error = Some(e);
                 }
                 DataMsg::Verification(report) => {
@@ -2274,9 +2378,13 @@ impl StormApp {
                     self.state.sounding_error = Some(e);
                     self.state.sounding_requested = None;
                 }
-                DataMsg::Terrain(grid) => {
+                DataMsg::Terrain { site, grid } => {
+                    if site != self.state.site_id {
+                        continue;
+                    }
                     log::info!("terrain grid loaded: {}x{}", grid.width, grid.height);
                     self.state.qc_terrain = Some(grid);
+                    self.state.qc_terrain_site = site;
                     self.state.qc_terrain_pending = false;
                     self.state.qc_terrain_error = None;
                     // The raster signature does not contain the terrain grid
@@ -2284,10 +2392,13 @@ impl StormApp {
                     self.radar_tex = None;
                     self.radar_pending = None;
                 }
-                DataMsg::TerrainError(e) => {
-                    log::warn!("terrain: {e}");
+                DataMsg::TerrainError { site, error } => {
+                    if site != self.state.site_id {
+                        continue;
+                    }
+                    log::warn!("terrain: {error}");
                     self.state.qc_terrain_pending = false;
-                    self.state.qc_terrain_error = Some(e);
+                    self.state.qc_terrain_error = Some(error);
                 }
                 DataMsg::Hrrr(series) => {
                     log::info!("HRRR series: {} profiles", series.profiles.len());
@@ -2324,6 +2435,11 @@ impl StormApp {
                     self.state.forecast_requested = None;
                     self.pump_ai_data();
                 }
+                DataMsg::ForecastError(e) => {
+                    log::warn!("forecast: {e}");
+                    self.state.forecast_requested = None;
+                    self.state.status_text = format!("error: {e}");
+                }
                 DataMsg::OutlookDiscussion(day, text) => {
                     log::debug!("outlook day {day} discussion: {} bytes", text.len());
                     self.state.outlook_discussion = Some((day, text));
@@ -2343,13 +2459,15 @@ impl StormApp {
                         // type without dropping the other three.
                         self.state
                             .outlooks
-                            .retain(|x| !(x.day == o.day && x.ty == o.ty));
+                            .retain(|x| x.day == self.state.outlook_day && x.ty != o.ty);
                         self.state.outlooks.push(o);
                         self.state.outlook = self
                             .state
                             .outlooks
                             .iter()
-                            .find(|x| x.ty == self.state.outlook_type)
+                            .find(|x| {
+                                x.day == self.state.outlook_day && x.ty == self.state.outlook_type
+                            })
                             .cloned();
                         self.pump_ai_data();
                     }
@@ -2367,6 +2485,10 @@ impl StormApp {
                     self.state.timeline_scrub_pointer_down = false;
                     // A site/mode switch supersedes the resume catch-up.
                     self.state.end_resume_catchup();
+                    self.state.srm_cache = None;
+                    self.state.srm_pending = None;
+                    self.state.srm_shown_key = None;
+                    self.srm_requested_at = None;
                     self.radar_tex = None;
                     self.radar_pending = None;
                     self.rotation_cache = None;
@@ -2435,6 +2557,10 @@ impl StormApp {
                     self.pump_ai_data();
                 }
                 DataMsg::Qpe { product, mosaics } => {
+                    if product != self.state.qpe_product {
+                        log::debug!("QPE: ignoring stale {} reply", product.label());
+                        continue;
+                    }
                     self.state.qpe_requested_at = None;
                     if let Some(wide) = mosaics.first() {
                         log::info!(
@@ -2447,10 +2573,16 @@ impl StormApp {
                         );
                     }
                     self.state.qpe = Some((mosaics, std::time::Instant::now()));
-                    self.state.qpe_product = product;
                     self.pump_ai_data();
                 }
                 DataMsg::ModelField(field) => {
+                    if field.model != self.state.model_field_model
+                        || field.kind != self.state.model_field_kind
+                        || field.hour != self.state.model_field_hour
+                    {
+                        log::debug!("model field: ignoring stale reply");
+                        continue;
+                    }
                     log::info!(
                         "{} field {:?} f{:02} valid {}: {}x{}",
                         field.model.label(),
@@ -2463,7 +2595,17 @@ impl StormApp {
                     self.state.model_field = Some((field, std::time::Instant::now()));
                     self.state.model_field_requested_at = None;
                 }
-                DataMsg::Goes { images } => {
+                DataMsg::Goes {
+                    layer,
+                    west_satellite,
+                    images,
+                } => {
+                    let want_west = radar_core::sites::site(&self.state.site_id)
+                        .is_some_and(|s| s.longitude < -105.0);
+                    if layer != self.state.goes_layer || west_satellite != want_west {
+                        log::debug!("GOES: ignoring stale {} reply", layer.label());
+                        continue;
+                    }
                     self.state.goes_pending = None;
                     if let Some(first) = images.first() {
                         log::info!(
@@ -2489,21 +2631,24 @@ impl StormApp {
                     self.pump_ai_data();
                 }
                 DataMsg::FuturecastRun {
+                    req_id,
                     init,
                     bbox,
                     frames,
                     extended,
                 } => {
-                    // A late message from a previous site or horizon must not
-                    // replace the current run.
+                    // A late message from a previous site, request or horizon
+                    // must not replace the current run (nor abort draining the
+                    // rest of the channel!).
                     let wanted = radar_core::sites::site(&self.state.site_id).map(|site| {
                         radar_data::futurecast::forecast_box(site.latitude, site.longitude)
                     });
-                    if wanted.is_some_and(|wanted| wanted != bbox)
+                    if req_id != self.futurecast_req_id
+                        || wanted.is_some_and(|wanted| wanted != bbox)
                         || extended != self.state.futurecast_extended
                     {
                         log::debug!("FutureCast: ignoring a stale run");
-                        return;
+                        continue;
                     }
                     self.state.futurecast_pending = true;
                     let previous_hour = self
@@ -2544,7 +2689,10 @@ impl StormApp {
                     self.state.status_text =
                         format!("FutureCast · HRRR {}Z run", init.format("%H"));
                 }
-                DataMsg::FuturecastFrame(frame) => {
+                DataMsg::FuturecastFrame { req_id, frame } => {
+                    if req_id != self.futurecast_req_id {
+                        continue;
+                    }
                     let hour = frame.hour;
                     if let Some(futurecast) = self.state.futurecast.as_mut()
                         && frame.init == futurecast.init
@@ -2559,14 +2707,17 @@ impl StormApp {
                     self.pump_ai_data();
                 }
                 DataMsg::FuturecastDone {
+                    req_id,
                     received,
                     total,
                     error,
                     extended,
                 } => {
-                    if extended != self.state.futurecast_extended {
-                        log::debug!("FutureCast: ignoring a done message for the other horizon");
-                        return;
+                    if req_id != self.futurecast_req_id
+                        || extended != self.state.futurecast_extended
+                    {
+                        log::debug!("FutureCast: ignoring a stale done message");
+                        continue;
                     }
                     self.state.futurecast_pending = false;
                     if let Some(futurecast) = self.state.futurecast.as_mut() {
@@ -2606,6 +2757,7 @@ impl StormApp {
                             self.state.ai_pending_look = None;
                             self.state.ai_pending_site = None;
                             self.state.ai_pending_site_at = None;
+                            self.state.ai_pending_site_volumes = 0;
                             self.state.ai_data_depth = 0;
                             self.state.ai_pending_data.clear();
                             self.state.ai_pending_data_at = None;
@@ -2693,11 +2845,13 @@ impl StormApp {
                             }
                             *by_min.entry(minute).or_insert(0) += 1;
                         }
-                        // Merge into existing bins. Only add bins we haven't seen for this update.
+                        // Merge into existing bins, accumulating flash counts
+                        // when multiple 20-second files land in the same minute.
                         for (m, c) in by_min {
                             let mut found = false;
-                            for (bm, _bc) in self.state.lightning_bins.iter() {
+                            for (bm, bc) in self.state.lightning_bins.iter_mut() {
                                 if *bm == m {
+                                    *bc = bc.saturating_add(c);
                                     found = true;
                                     break;
                                 }
@@ -2758,6 +2912,11 @@ impl StormApp {
                     if self.state.srm_pending == Some(key) {
                         self.state.srm_pending = None;
                     }
+                    if volume.meta.site_id != self.state.site_id && volume.meta.site_id != "UNKNOWN"
+                    {
+                        log::debug!("SRM {key:x}: ignoring stale site {}", volume.meta.site_id);
+                        continue;
+                    }
                     let build_ms = volume
                         .sweeps
                         .first()
@@ -2771,6 +2930,12 @@ impl StormApp {
                         volume.sweeps.len()
                     );
                     self.state.srm_cache = Some((key, volume));
+                }
+                DataMsg::SrmUnavailable { key } => {
+                    if self.state.srm_pending == Some(key) {
+                        self.state.srm_pending = None;
+                    }
+                    self.state.srm_shown_key = Some(key);
                 }
                 DataMsg::ArchiveText { id, text } => {
                     self.state.archive_text_requested.remove(&id);
@@ -2797,9 +2962,9 @@ impl StormApp {
 
         self.drain_ai_fresh_queue();
 
-        // Pending archive jump (set by clicking a historical warning): once
-        // the ring holds a frame near the warning's time, park the playhead
-        // there — alongside it the archive date/time it was loaded for.
+        // Pending archive jump (set by clicking a historical warning or a
+        // cached day): track the closest frame as volumes stream in, and only
+        // disarm early on an exact hit (<= 60 s) or once the load finishes.
         if let Some((target, armed)) = self.state.archive_jump {
             if armed.elapsed() > std::time::Duration::from_secs(60) {
                 self.state.archive_jump = None;
@@ -2811,11 +2976,14 @@ impl StormApp {
                 .map(|(i, f)| (i, (f.volume_start - target).num_seconds().abs()))
                 .min_by_key(|&(_, d)| d)
             {
-                // Within 12 minutes of the warning's issuance (a scan or
-                // two before/after is the right picture of the warning).
+                let loading = self.state.load_progress.as_ref().is_some_and(|p| {
+                    p.done < p.total && p.at.elapsed() < std::time::Duration::from_secs(10)
+                });
                 if delta <= 12 * 60 {
                     self.state.playhead = idx;
-                    self.state.archive_jump = None;
+                    if delta <= 60 || !loading {
+                        self.state.archive_jump = None;
+                    }
                 }
             }
         }
@@ -2840,6 +3008,8 @@ impl StormApp {
                     self.state.loop_state = LoopState::Paused;
                 }
             } else {
+                self.state.timeline_scrub_last_touch = None;
+                self.state.timeline_scrub_pointer_down = false;
                 self.state.loop_state = match self.state.loop_state {
                     LoopState::Playing => {
                         // Stopping means "show me now": jump to the newest scan,
@@ -2858,15 +3028,17 @@ impl StormApp {
         if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
             if futurecast_active {
                 self.state.futurecast_step(1);
-            } else {
-                self.state.step_forward();
+            } else if !self.state.ring.is_empty() {
+                let next = (self.state.playhead + 1).min(self.state.ring.len() - 1);
+                self.state.scrub_timeline_to(next);
             }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
             if futurecast_active {
                 self.state.futurecast_step(-1);
-            } else {
-                self.state.step_back();
+            } else if !self.state.ring.is_empty() {
+                let prev = self.state.playhead.saturating_sub(1);
+                self.state.scrub_timeline_to(prev);
             }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.state.measure_mode {
@@ -3080,12 +3252,21 @@ impl StormApp {
         }
         #[cfg(windows)]
         {
-            self.state.update_status = Some("Restarting to install the update…".into());
-            let _ = std::process::Command::new(&path)
+            match std::process::Command::new(&path)
                 .arg("--silent")
                 .arg("--update")
-                .spawn();
-            std::process::exit(0);
+                .spawn()
+            {
+                Ok(_) => {
+                    self.state.update_status = Some("Restarting to install the update…".into());
+                    std::process::exit(0);
+                }
+                Err(error) => {
+                    self.state.update_status = Some(format!(
+                        "Could not start the installer ({error}). Run it manually or download from GitHub."
+                    ));
+                }
+            }
         }
         #[cfg(target_os = "linux")]
         {
@@ -3117,11 +3298,17 @@ impl StormApp {
                 Ok(())
             })();
             match install {
-                Ok(()) => {
-                    self.state.update_status = Some("Restarting into the new version…".into());
-                    let _ = std::process::Command::new(&appimage).spawn();
-                    std::process::exit(0);
-                }
+                Ok(()) => match std::process::Command::new(&appimage).spawn() {
+                    Ok(_) => {
+                        self.state.update_status = Some("Restarting into the new version…".into());
+                        std::process::exit(0);
+                    }
+                    Err(error) => {
+                        self.state.update_status = Some(format!(
+                            "Updated the AppImage, but could not restart automatically ({error}). Reopen Stormscope."
+                        ));
+                    }
+                },
                 Err(error) => {
                     self.state.update_status = Some(format!(
                         "Could not replace the AppImage ({}). Download it from GitHub instead.",
@@ -3558,6 +3745,16 @@ impl StormApp {
         self.state.voice_pending_at = None;
         self.state.voice_totals_wanted = false;
         self.state.voice_last_activity = None;
+        self.live_pending_tool = None;
+        self.ai_data_from_live = false;
+        self.state.ai_pending = false;
+        self.state.ai_looking_at = None;
+        self.state.ai_pending_look = None;
+        self.state.ai_pending_site = None;
+        self.state.ai_pending_site_at = None;
+        self.state.ai_pending_site_volumes = 0;
+        self.state.ai_pending_data.clear();
+        self.state.ai_pending_data_at = None;
         self.live_rx = None;
         if let Some(mut live) = self.live.take() {
             live.stop();
@@ -3647,6 +3844,7 @@ impl StormApp {
                 );
                 self.state.ai_pending_site = Some(best.clone());
                 self.state.ai_pending_site_at = Some(std::time::Instant::now());
+                self.state.ai_pending_site_volumes = 0;
                 self.state.ai_looking_at = Some(format!("{names} (nearest radar {best})"));
                 self.state.ai_pending = true;
                 self.state.ai_error = None;
@@ -3925,13 +4123,14 @@ impl StormApp {
                 );
                 self.state.ai_pending_site = Some(best.clone());
                 self.state.ai_pending_site_at = Some(std::time::Instant::now());
+                self.state.ai_pending_site_volumes = 0;
                 self.state.ai_looking_at = Some(format!("{names} (nearest radar {best})"));
                 self.state.ai_pending = true;
                 self.state.ai_error = None;
                 self.ai_note(format!(
                     "Switching to {best} — the closest radar to {names} — for a sharper look."
                 ));
-                self.state.ai_look_depth = 1;
+                self.state.ai_look_depth = self.state.ai_look_depth.saturating_add(1);
                 // The question is about current weather; a site switch loads
                 // live data, so leave archive mode with it.
                 self.state.mode = crate::state::Mode::Live;
@@ -3942,7 +4141,7 @@ impl StormApp {
         }
 
         self.state.ai_looking_at = Some(names);
-        self.state.ai_look_depth = 1;
+        self.state.ai_look_depth = self.state.ai_look_depth.saturating_add(1);
         self.state.ai_pending = true;
         self.state.ai_error = None;
         let question = self.state.ai_question_ctx.clone();
@@ -3990,28 +4189,29 @@ impl StormApp {
                 .as_ref()
                 .is_none_or(|fc| fc.loaded() == 0 || fc.extended != want_extended)
         {
-            let Some(site) = radar_core::sites::site(&self.state.site_id) else {
-                return false;
-            };
-            if !radar_data::futurecast::supported(site.latitude, site.longitude) {
-                self.ai_note("HRRR FutureCast covers the CONUS only.".into());
-                return false;
+            if let Some(site) = radar_core::sites::site(&self.state.site_id) {
+                if !radar_data::futurecast::supported(site.latitude, site.longitude) {
+                    self.ai_note("HRRR FutureCast covers the CONUS only.".into());
+                } else {
+                    self.state.futurecast_extended = want_extended;
+                    self.set_futurecast(true);
+                    self.state.futurecast_pending = true;
+                    self.state.futurecast_requested_at = Some(std::time::Instant::now());
+                    self.state.futurecast_site = self.state.site_id.clone();
+                    self.futurecast_req_id = self.futurecast_req_id.wrapping_add(1);
+                    let bbox = radar_data::futurecast::forecast_box(site.latitude, site.longitude);
+                    let _ = self.tx.send(DataCmd::LoadFuturecast {
+                        req_id: self.futurecast_req_id,
+                        bbox,
+                        extended: want_extended,
+                    });
+                    waiting.push("futurecast".into());
+                    let horizon = if want_extended { "48-hour" } else { "18-hour" };
+                    notes.push(format!(
+                        "HRRR FutureCast ({horizon} run — downloading, this can take 30–60 s)"
+                    ));
+                }
             }
-            self.state.futurecast_extended = want_extended;
-            self.state.show_futurecast = true;
-            self.state.futurecast_pending = true;
-            self.state.futurecast_requested_at = Some(std::time::Instant::now());
-            self.state.futurecast_site = self.state.site_id.clone();
-            let bbox = radar_data::futurecast::forecast_box(site.latitude, site.longitude);
-            let _ = self.tx.send(DataCmd::LoadFuturecast {
-                bbox,
-                extended: want_extended,
-            });
-            waiting.push("futurecast".into());
-            let horizon = if want_extended { "48-hour" } else { "18-hour" };
-            notes.push(format!(
-                "HRRR FutureCast ({horizon} run — downloading, this can take 30–60 s)"
-            ));
         }
         if let Some(point) = &request.forecast {
             self.state.forecast = None;
@@ -4067,6 +4267,9 @@ impl StormApp {
                 .as_ref()
                 .is_none_or(|o| o.day != day || o.ty != ty);
             if outdated {
+                if self.state.outlook_day != day {
+                    self.state.outlooks.clear();
+                }
                 self.state.outlook = None;
                 self.state.outlook_day = day;
                 self.state.outlook_type = ty;
@@ -4325,22 +4528,25 @@ impl StormApp {
                 "Still waiting for a GPS fix — place a marker, or try the GPS button.".into(),
             );
         }
-        self.build_brief_inner(look, None, None)
+        self.build_brief_inner(look, None, None, None)
     }
 
     /// The full snapshot builder shared by manual chat and the automatic live
-    /// update. The live path passes the tracks and ETAs it just computed so
-    /// both sides of the prompt describe the same scan.
+    /// update. The live path passes the volume, tracks and ETAs it just
+    /// computed so both sides of the prompt describe the same scan.
     fn build_brief_inner(
         &self,
         look: &[LookPointSample],
+        volume_override: Option<Arc<radar_core::Volume>>,
         tracks_override: Option<&[radar_render::StormTrack]>,
         marker_etas_override: Option<&[Option<MarkerEta>]>,
     ) -> Result<crate::brief::Brief, String> {
         let Some(site) = radar_core::sites::site(&self.state.site_id) else {
             return Err("No radar site is selected.".into());
         };
-        let Some(volume) = self.state.current().map(|f| Arc::clone(&f.volume)) else {
+        let Some(volume) =
+            volume_override.or_else(|| self.state.current().map(|f| Arc::clone(&f.volume)))
+        else {
             return Err("No radar volume is loaded yet.".into());
         };
         // The map computes tracks while drawing, but an AI question can
@@ -4378,7 +4584,15 @@ impl StormApp {
         let marker_etas = marker_etas_override.unwrap_or(&self.marker_etas);
         let mrms = self.state.mrms.as_ref().map(|(m, _)| m.as_slice());
         let goes = self.state.goes.as_ref().map(|(i, _)| i.as_slice());
-        let srm = self.state.srm_cache.as_ref().map(|(_, v)| v.as_ref());
+        let srm = self
+            .state
+            .srm_cache
+            .as_ref()
+            .filter(|(_, v)| {
+                (v.meta.site_id == self.state.site_id || v.meta.site_id == "UNKNOWN")
+                    && v.meta.volume_start == volume.meta.volume_start
+            })
+            .map(|(_, v)| v.as_ref());
         let rotation =
             radar_core::severe::rotation_signatures(&volume, site.latitude, site.longitude);
         let hail_volumes: Vec<&radar_core::Volume> =
@@ -4681,7 +4895,12 @@ impl StormApp {
         // full snapshot (sounding, rotation, hail, VAD, QPE, model fields,
         // MRMS, GOES, HRRR/FutureCast, totals, reports) plus the live scan
         // series and deterministic primary assessment.
-        let full = match self.build_brief_inner(&[], Some(&tracks), Some(&marker_etas)) {
+        let full = match self.build_brief_inner(
+            &[],
+            Some(Arc::clone(&volume)),
+            Some(&tracks),
+            Some(&marker_etas),
+        ) {
             Ok(full) => full,
             Err(error) => {
                 log::warn!("Live AI: could not build the full snapshot: {error}");
@@ -5097,6 +5316,7 @@ impl StormApp {
         self.state.futurecast_requested_at = None;
         self.state.futurecast_playing = true;
         self.state.futurecast_last_step = 0.0;
+        self.futurecast_req_id = self.futurecast_req_id.wrapping_add(1);
     }
 
     /// Advance the FutureCast animation. This lives on the app, not in the
@@ -5186,7 +5406,9 @@ impl StormApp {
         self.state.futurecast_requested_at = Some(std::time::Instant::now());
         self.state.futurecast_pending = true;
         self.state.futurecast_site = self.state.site_id.clone();
+        self.futurecast_req_id = self.futurecast_req_id.wrapping_add(1);
         let _ = self.tx.send(DataCmd::LoadFuturecast {
+            req_id: self.futurecast_req_id,
             bbox,
             extended: self.state.futurecast_extended,
         });
@@ -5211,6 +5433,9 @@ impl StormApp {
             self.state.srm_shown_key = Some(key);
             return;
         }
+        if self.state.srm_shown_key == Some(key) {
+            return;
+        }
         if let Some(pending) = self.state.srm_pending {
             // A derivation this old means the request was lost (site switch,
             // archive jump); ask again rather than showing nothing forever.
@@ -5231,6 +5456,18 @@ impl StormApp {
         else {
             return;
         };
+        if !frame_volume
+            .meta
+            .moments
+            .contains(&radar_core::Moment::Velocity)
+            && !frame_volume
+                .meta
+                .moments
+                .contains(&radar_core::Moment::DealiasedVelocity)
+        {
+            self.state.srm_shown_key = Some(key);
+            return;
+        }
         self.state.srm_pending = Some(key);
         self.srm_requested_at = Some(std::time::Instant::now());
         let _ = self.tx.send(DataCmd::DeriveSrm {
@@ -5247,6 +5484,7 @@ impl StormApp {
             // Closing the pane must not leave a renderer/mesh worker alive.
             self.view3d = None;
             self.view3d_section_key = None;
+            self.view3d_count_seen = 0;
             log::debug!("3D pane off: released its GPU resources and mesh worker");
         }
         let mut voice_points: Vec<(f64, f64)> = self
@@ -5431,16 +5669,30 @@ impl StormApp {
             }
         }
         // Official Level III N0Q: refresh every 5 minutes, or immediately
-        // after a radar-site change.
-        if self.state.show_level3 && !self.state.level3_pending {
-            let due = self
-                .state
-                .level3
-                .as_ref()
-                .is_none_or(|(_, at)| at.elapsed() >= std::time::Duration::from_secs(5 * 60))
-                || self.state.level3_site != self.state.site_id;
-            if due {
-                self.fetch_level3_now();
+        // after a radar-site change (with a 60 s retry backoff on failure).
+        if self.state.show_level3 {
+            if self.state.level3_pending
+                && self
+                    .state
+                    .level3_requested_at
+                    .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(60))
+            {
+                self.state.level3_pending = false;
+            }
+            if !self.state.level3_pending {
+                let site_changed = self.state.level3_site != self.state.site_id;
+                let due =
+                    self.state.level3.as_ref().is_none_or(|(_, at)| {
+                        at.elapsed() >= std::time::Duration::from_secs(5 * 60)
+                    }) || site_changed;
+                let throttled = site_changed
+                    || self
+                        .state
+                        .level3_requested_at
+                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60));
+                if due && throttled {
+                    self.fetch_level3_now();
+                }
             }
         }
         // Ambient: auto-fetch on startup and every 5 minutes.
@@ -5529,15 +5781,15 @@ impl StormApp {
                     .map(|mb| mb.to_string())
                     .unwrap_or_else(|| "?".into()),
             );
-            // Belt-and-braces on top of the mallopt tuning in main.rs: hand
-            // free heap pages back to the OS periodically, so a process left
-            // open all day doesn't creep into system memory pressure.
-            if self.last_trim.elapsed() >= std::time::Duration::from_secs(300) {
-                self.last_trim = std::time::Instant::now();
-                #[cfg(target_env = "gnu")]
-                unsafe {
-                    libc::malloc_trim(0);
-                }
+        }
+        // Belt-and-braces on top of the mallopt tuning in main.rs: hand
+        // free heap pages back to the OS periodically, so a process left
+        // open all day doesn't creep into system memory pressure.
+        if self.last_trim.elapsed() >= std::time::Duration::from_secs(300) {
+            self.last_trim = std::time::Instant::now();
+            #[cfg(target_env = "gnu")]
+            unsafe {
+                libc::malloc_trim(0);
             }
         }
 

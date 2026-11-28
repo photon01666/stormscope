@@ -95,20 +95,19 @@ fn install_dir() -> PathBuf {
 fn install(update: bool) -> Result<(), String> {
     if APP_EXE.is_empty() {
         return Err(
-            "This installer was built without the Stormscope app payload. Rebuild it with              STORMSCOPE_APP_EXE pointing at the release executable."
+            "This installer was built without the Stormscope app payload. Rebuild it with STORMSCOPE_APP_EXE pointing at the release executable."
                 .into(),
         );
     }
-    // The running app locks its exe. The installer is a different process, so
-    // it can terminate the old copy and replace it.
-    if update {
+    let dir = install_dir();
+    let target = dir.join(EXE_NAME);
+    // The running app locks its exe. Terminate any running copy whenever we
+    // are updating or replacing an existing installation.
+    if update || target.exists() {
         kill_running_app();
         std::thread::sleep(std::time::Duration::from_millis(600));
     }
-    let dir = install_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-
-    let target = dir.join(EXE_NAME);
     // Retry briefly in case Windows is still releasing the old executable.
     let mut last = None;
     for _ in 0..20 {
@@ -205,25 +204,6 @@ fn uninstall_app(silent: bool) {
          Remove-Item ([Environment]::GetFolderPath('Programs')+'\\{APP_NAME}.lnk') -ErrorAction SilentlyContinue;\
          Remove-Item 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{APP_NAME}' -Recurse -ErrorAction SilentlyContinue"
     ));
-    // The uninstaller is running from the install directory; delete it after
-    // this process exits.
-    let _ = Command::new("cmd")
-        .args([
-            "/C",
-            "ping",
-            "127.0.0.1",
-            "-n",
-            "3",
-            ">",
-            "nul",
-            "&",
-            "rmdir",
-            "/s",
-            "/q",
-        ])
-        .arg(dir)
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
     if !silent {
         message(
             "Stormscope uninstalled",
@@ -231,11 +211,23 @@ fn uninstall_app(silent: bool) {
             MB_OK | MB_ICONINFORMATION,
         );
     }
+    // The uninstaller is running from the install directory; spawn the delayed
+    // removal *after* the modal dialog closes so the process exits before
+    // `rmdir` runs, and pass the path via an env var so spaces/metacharacters
+    // in `%LOCALAPPDATA%` cannot break or inject into `cmd /C`.
+    let _ = Command::new("cmd")
+        .env("STORMSCOPE_UNINSTALL_DIR", &dir)
+        .args([
+            "/C",
+            "ping 127.0.0.1 -n 3 > nul & rmdir /s /q \"%STORMSCOPE_UNINSTALL_DIR%\"",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
 }
 
 #[cfg(windows)]
 fn run_powershell(script: &str) -> std::io::Result<()> {
-    Command::new("powershell")
+    let status = Command::new("powershell")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -245,8 +237,14 @@ fn run_powershell(script: &str) -> std::io::Result<()> {
             script,
         ])
         .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .map(|_| ())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "powershell exited with {status}"
+        )))
+    }
 }
 
 #[cfg(windows)]

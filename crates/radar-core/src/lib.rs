@@ -190,7 +190,11 @@ impl MomentData {
         if ray >= self.ray_count || gate >= self.gate_count {
             return None;
         }
-        let dn = self.data[ray * self.gate_count + gate];
+        if !self.calibration.scale.is_finite() || self.calibration.scale == 0.0 {
+            return None;
+        }
+        let idx = ray.checked_mul(self.gate_count)?.checked_add(gate)?;
+        let dn = *self.data.get(idx)?;
         if dn == 0 {
             return None;
         }
@@ -201,7 +205,8 @@ impl MomentData {
         if ray >= self.ray_count || gate >= self.gate_count {
             return None;
         }
-        let dn = self.data[ray * self.gate_count + gate];
+        let idx = ray.checked_mul(self.gate_count)?.checked_add(gate)?;
+        let dn = *self.data.get(idx)?;
         if dn == 0 { None } else { Some(dn) }
     }
 }
@@ -244,7 +249,7 @@ impl Volume {
             .min_by(|a, b| {
                 (a.1.elevation_deg - tilt_deg)
                     .abs()
-                    .partial_cmp(&(b.1.elevation_deg - tilt_deg))
+                    .partial_cmp(&(b.1.elevation_deg - tilt_deg).abs())
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .map(|(i, _)| i)
@@ -265,7 +270,7 @@ impl Volume {
             .min_by(|a, b| {
                 (a.1.elevation_deg - tilt_deg)
                     .abs()
-                    .partial_cmp(&(b.1.elevation_deg - tilt_deg))
+                    .partial_cmp(&(b.1.elevation_deg - tilt_deg).abs())
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .map(|(i, _)| i);

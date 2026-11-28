@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.9.8 — 2026-11-28
+
+**Radar accuracy, decoding & derived products**
+- Fixed `Volume::sweep_near` tilt selection (`abs()` on elevation delta) and split-cut VCP deduplication so vertical sampling and VIL keep the long-range surveillance sweep instead of truncating at Doppler range.
+- Mapped WSR-88D range-folded gates (DN 1) to no-data so folded returns no longer render as extreme velocity or correlation-coefficient spikes; fixed SNR threshold scaling (`1/8 dB`) and unwrapped 360° PHI jumps in KDP derivation.
+- Fixed beam-blockage terrain lookup azimuth conversion and resampled terrain DEM tiles from Web Mercator to uniform latitude spacing.
+- Corrected sounding severe/tornado LCL/LFC heights to AGL, included partial first-buoyant-layer crossings in CAPE/CIN, updated SRH to Davies-Jones et al. (1990), added `cos(elev)` projection and wider headroom to SRM/dealiased velocity, and upgraded VAD to a full 3-parameter Browning–Wexler fit.
+
+**Data feeds, overlays & 3D rendering**
+- Fixed MRMS GRIB2 sign-magnitude decoding for negative coordinates and scale factors, GOES GLM NetCDF packed timestamp decoding and concurrent scratch files, Lambert wind rotation for HRRR 500 mb and RAP soundings, RAP subterranean level filtering, HRRR/RAP run-total APCP selection with NaN hole filling, SPC 8-digit MCD longitudes west of 100°W, PWPF embedded KMZ imagery and hole handling, METAR deduplication and fractional visibilities, RAOB missing-wind interpolation, NWS observation unit conversions, and warning-archive caching/parsing.
+- Fixed 3D offscreen supersampling texture-size clamping, vertical-exaggeration normal transforms, exact radial ground fade, echo-edge normals, isosurface triangle winding, dark-mode basemap pure-black ink lift, and antimeridian ground-tile bounds.
+
+**UI, map, multi-pane, AI & voice**
+- Fixed pinch-zoom scaling, post-pan zoom, stale radar scaling across resizes, out-of-range and SRM `0 °C` melting-layer probes, touch measurement dragging, ETA rounding, raster PWPF opacity, probability-outlook hover/detail cards, multi-polygon 3D warnings, 3D WASD ground directions, and panel state/target resets across forecast, sounding, HRRR, model compare, trends, midlevel, alerts, and totals views.
+- Fixed multi-pane window ID collisions and bidirectional WPC/PWPF/marker sync; switched config saves to atomic writes with `0600` secret permissions and `.corrupt` backups; tightened the animation ring budget to 512 MB; fixed background worker stale-reply races, DST day windows, archive paging direction, and live-poller auto-recovery.
+- Fixed AI directive parsing, polygon-hole SPC checks, Piper CLI detection/validation, and proximity-before-seen alert filtering so approaching storms still trigger voice alerts.
+
+**Android & Windows installer**
+- Separated Android alert audio from active Gemini Live sessions so spoken warnings do not interrupt live voice conversations, added WebSocket/tool timeouts, fixed UTF-8 IME diffing, cleared stale GPS fixes synchronously, and fixed Storm Watch JSON `null` handling, 8 km station cache invalidation, and service survival on activity destroy.
+- Hardened the Windows installer (terminating running instances on reinstall, uninstall confirmation ordering, safe install-dir passing, and PowerShell exit checks) and enforced HTTPS/trusted-host checks and semver prerelease ordering in the self-updater.
+
 ## v1.9.7.1 — 2026-11-16
 
 **Storm Watch matches the forecast exactly**

@@ -49,7 +49,7 @@ pub struct VideoEmbed {
     parent: ParentWindow,
     webview: Option<wry::WebView>,
     video_id: Option<String>,
-    last_bounds: Option<egui::Rect>,
+    last_bounds: Option<(egui::Rect, u32)>,
     hidden: bool,
     close_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -62,7 +62,10 @@ impl VideoEmbed {
             // window. Initialise GTK on the UI thread before the first WebView.
             match gtk::init() {
                 Ok(()) => GTK_READY.store(true, std::sync::atomic::Ordering::Relaxed),
-                Err(error) => log::warn!("GTK init for embedded video failed: {error}"),
+                Err(error) => {
+                    log::warn!("GTK init for embedded video failed: {error}");
+                    return None;
+                }
             }
         }
         Some(Self {
@@ -90,7 +93,12 @@ impl VideoEmbed {
         pixels_per_point: f32,
     ) -> Result<(), String> {
         #[cfg(target_os = "linux")]
-        pump_gtk();
+        {
+            if !GTK_READY.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("GTK is not initialized for embedded video".into());
+            }
+            pump_gtk();
+        }
 
         let Some(player) = player else {
             self.webview = None;
@@ -168,7 +176,7 @@ impl VideoEmbed {
                 .map_err(|error| format!("{error}"))?;
             self.webview = Some(webview);
             self.video_id = Some(player.id.clone());
-            self.last_bounds = Some(rect);
+            self.last_bounds = Some((rect, pixels_per_point.to_bits()));
             return Ok(());
         }
 
@@ -185,13 +193,14 @@ impl VideoEmbed {
             }
             self.video_id = Some(player.id.clone());
         }
-        if self.last_bounds != Some(rect)
+        let bounds_key = (rect, pixels_per_point.to_bits());
+        if self.last_bounds != Some(bounds_key)
             && let Some(webview) = &self.webview
         {
             webview
                 .set_bounds(bounds)
                 .map_err(|error| format!("{error}"))?;
-            self.last_bounds = Some(rect);
+            self.last_bounds = Some(bounds_key);
         }
         Ok(())
     }

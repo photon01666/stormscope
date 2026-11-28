@@ -244,8 +244,16 @@ fn issuing_office(props: &serde_json::Value) -> String {
         .and_then(|v| v.as_str())
     {
         let pil = pil.trim();
-        if pil.len() >= 4 {
-            return pil[pil.len() - 3..].to_string();
+        if pil.chars().count() >= 4 {
+            let tail: String = pil
+                .chars()
+                .rev()
+                .take(3)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            return tail;
         }
     }
     String::new()
@@ -296,21 +304,24 @@ impl ZoneSource {
         if let Some(cached) = self.cache.get(url) {
             return cached.clone();
         }
-        let result = self.fetch_rings(url);
-        self.cache.insert(url.to_string(), result.clone());
-        result
+        match self.fetch_rings(url) {
+            Ok(result) => {
+                self.cache.insert(url.to_string(), result.clone());
+                result
+            }
+            Err(_) => None,
+        }
     }
 
-    fn fetch_rings(&self, url: &str) -> Option<Vec<Vec<(f64, f64)>>> {
+    fn fetch_rings(&self, url: &str) -> Result<Option<Vec<Vec<(f64, f64)>>>> {
         let response = self
             .client
             .get(url)
             .header("Accept", "application/geo+json")
             .send()
-            .and_then(reqwest::blocking::Response::error_for_status)
-            .ok()?;
-        let feature: serde_json::Value = response.json().ok()?;
-        geometry_rings(feature.get("geometry"))
+            .and_then(reqwest::blocking::Response::error_for_status)?;
+        let feature: serde_json::Value = response.json()?;
+        Ok(geometry_rings(feature.get("geometry")))
     }
 }
 

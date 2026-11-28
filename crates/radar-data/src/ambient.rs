@@ -77,9 +77,11 @@ impl AmbientSource {
             .client
             .get(&url)
             .send()
-            .context("requesting ambient stations")?;
+            .map_err(|e| anyhow::anyhow!("requesting ambient stations: {}", e.without_url()))?;
         let status = resp.status();
-        let text = resp.text().context("reading ambient response")?;
+        let text = resp
+            .text()
+            .map_err(|e| anyhow::anyhow!("reading ambient response: {}", e.without_url()))?;
         if !status.is_success() {
             anyhow::bail!("ambient stations HTTP {}: {}", status, text);
         }
@@ -184,6 +186,7 @@ fn parse_device(d: &Value) -> AmbientStation {
 fn loose_f64(v: &Value) -> Option<f64> {
     v.as_f64()
         .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        .filter(|x| x.is_finite())
 }
 
 fn parse_coords(v: &Value) -> Option<AmbientCoords> {

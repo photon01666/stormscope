@@ -27,7 +27,7 @@ pub const RING_CAPACITY: usize = 24;
 #[cfg(not(target_os = "android"))]
 pub const RING_BUDGET_BYTES: usize = 3 * 1024 * 1024 * 1024;
 #[cfg(target_os = "android")]
-pub const RING_BUDGET_BYTES: usize = 3 * 1024 * 1024 * 1024;
+pub const RING_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 
 /// Never trim below this many frames — a loop needs a few scans to be a loop.
 #[cfg(not(target_os = "android"))]
@@ -160,6 +160,7 @@ pub fn available_moments(state: &AppState) -> Vec<Moment> {
 pub fn srm_key_of(volume: &Volume, toward_deg: f32, speed_kt: f32) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    volume.meta.site_id.hash(&mut h);
     volume.meta.volume_start.timestamp_millis().hash(&mut h);
     toward_deg.to_bits().hash(&mut h);
     speed_kt.to_bits().hash(&mut h);
@@ -1213,15 +1214,20 @@ pub struct AppState {
     // the convective products: impact-based snow/ice guidance, updated every
     // two hours by WPC.
     pub show_wpc: bool,
+    pub synced_show_wpc: bool,
     pub wpc_layers: Vec<radar_core::wssi::WssiLayer>,
     /// Draw every WSSI component for the selected period. Android starts with
     /// only the Overall Impact summary when the layer is enabled; desktop
     /// starts with all five components. The layer itself now starts off.
     pub wpc_all_components: bool,
+    pub synced_wpc_all_components: bool,
     pub wpc_component: radar_core::wssi::WssiComponent,
+    pub synced_wpc_component: radar_core::wssi::WssiComponent,
     pub wpc_period: radar_core::wssi::WssiPeriod,
+    pub synced_wpc_period: radar_core::wssi::WssiPeriod,
     /// Fill opacity of the WSSI polygons (0..=1).
     pub wpc_opacity: f32,
+    pub synced_wpc_opacity: f32,
     pub wpc_pending: bool,
     /// WSSI feature under the pointer: (layer index, feature index). The
     /// impact outlines are the clickable/hoverable target, not the fills.
@@ -1233,11 +1239,15 @@ pub struct AppState {
     // WPC Probabilistic Winter Precipitation Forecasts (PWPF): the amount /
     // probability complement to WSSI's impact index.
     pub show_pwpf: bool,
+    pub synced_show_pwpf: bool,
     pub pwpf_product: radar_core::pwpf::PwpfProduct,
+    pub synced_pwpf_product: radar_core::pwpf::PwpfProduct,
     pub pwpf_day: radar_core::pwpf::PwpfDay,
+    pub synced_pwpf_day: radar_core::pwpf::PwpfDay,
     pub pwpf_layer: Option<radar_core::pwpf::PwpfLayer>,
     pub pwpf_pending: bool,
     pub pwpf_opacity: f32,
+    pub synced_pwpf_opacity: f32,
     /// PWPF band or ice raster under the pointer; the tooltip resolves the
     /// exact band. `Feature` indexes the vector band list.
     pub pwpf_hover: Option<PwpfHit>,
@@ -1275,6 +1285,9 @@ pub struct AppState {
 
     // User-placed map markers.
     pub markers: Vec<MapMarker>,
+    /// Last marker list mirrored from pane 1 into a secondary pane, so
+    /// edits/additions made in a secondary pane propagate back to pane 1.
+    pub synced_markers: Vec<MapMarker>,
     /// Index of a marker whose label popup is open, if any.
     pub pending_marker: Option<usize>,
     /// Draft text for the open label popup. MUST persist across frames —
@@ -1498,7 +1511,11 @@ impl Default for AppState {
         let ai_api_key = std::env::var(provider_key_env)
             .ok()
             .filter(|v| !v.trim().is_empty())
-            .or_else(|| std::env::var("STORMSCOPE_AI_KEY").ok())
+            .or_else(|| {
+                std::env::var("STORMSCOPE_AI_KEY")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
             .or(ai.api_key.clone())
             .unwrap_or_default();
         let gemini_api_key = std::env::var("GEMINI_API_KEY")
@@ -1696,7 +1713,7 @@ impl Default for AppState {
             synoptic_last_view: None,
             synoptic_error: None,
             synoptic_pending: false,
-            show_synoptic: false,
+            show_synoptic: synoptic.show.unwrap_or(false),
             show_metar: false,
             metar_last_fetch: None,
             metar_last_attempt: None,
@@ -1726,7 +1743,7 @@ impl Default for AppState {
             ambient_last_attempt: None,
             ambient_error: None,
             ambient_pending: false,
-            show_ambient: true,
+            show_ambient: ambient.show.unwrap_or(true),
             ambient_hover: None,
             ambient_hover_at: 0.0,
             youtube_open: std::env::var_os("STORMSCOPE_YOUTUBE_OPEN").is_some(),
@@ -1942,21 +1959,30 @@ impl Default for AppState {
             outlook_discussion: None,
             outlook_discussion_requested: None,
             show_wpc: false,
+            synced_show_wpc: false,
             wpc_layers: Vec::new(),
             wpc_all_components: !small_screen,
+            synced_wpc_all_components: !small_screen,
             wpc_component: radar_core::wssi::WssiComponent::Overall,
+            synced_wpc_component: radar_core::wssi::WssiComponent::Overall,
             wpc_period: radar_core::wssi::WssiPeriod::Days1to3,
+            synced_wpc_period: radar_core::wssi::WssiPeriod::Days1to3,
             wpc_opacity: 0.0,
+            synced_wpc_opacity: 0.0,
             wpc_pending: false,
             wpc_hover: None,
             wpc_hover_at: 0.0,
             wpc_detail: None,
             show_pwpf: !small_screen,
+            synced_show_pwpf: !small_screen,
             pwpf_product: radar_core::pwpf::PwpfProduct::SnowAmount50,
+            synced_pwpf_product: radar_core::pwpf::PwpfProduct::SnowAmount50,
             pwpf_day: radar_core::pwpf::PwpfDay::Day1,
+            synced_pwpf_day: radar_core::pwpf::PwpfDay::Day1,
             pwpf_layer: None,
             pwpf_pending: false,
             pwpf_opacity: 0.05,
+            synced_pwpf_opacity: 0.05,
             pwpf_hover: None,
             pwpf_hover_at: 0.0,
             pwpf_detail: None,
@@ -1977,6 +2003,7 @@ impl Default for AppState {
             downloads_open: false,
             downloads_confirm: None,
             markers: load_markers(),
+            synced_markers: Vec::new(),
             pending_marker: None,
             pending_marker_label: String::new(),
             fullscreen: false,
@@ -2074,11 +2101,12 @@ impl Default for AppState {
 fn config_dir() -> std::path::PathBuf {
     #[cfg(windows)]
     {
-        if let Some(base) = std::env::var_os("APPDATA") {
+        if let Some(base) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
             return std::path::PathBuf::from(base).join("stormscope");
         }
     }
     let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
             std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
@@ -2087,17 +2115,75 @@ fn config_dir() -> std::path::PathBuf {
     base.join("stormscope")
 }
 
-/// Open a file for private writing: 0600 on Unix (the AI config can hold an
-/// API key), the default per-user ACL on Windows.
-fn private_writer(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+/// Atomically write a config file via a unique sibling temp file and rename.
+/// When `private` is true, enforces mode 0600 on Unix even if the target
+/// previously existed with broader permissions.
+fn write_config_atomic(path: &std::path::Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
-    {
+    if private {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    opts.open(path)
+    let mut file = opts.open(&tmp)?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.flush()?;
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Read and parse a JSON config file. If the file exists but cannot be parsed,
+/// log a warning and keep a `.corrupt` backup so subsequent saves do not
+/// silently destroy recoverable user settings.
+fn load_json_or_default<T>(path: &std::path::Path) -> T
+where
+    T: Default + serde::de::DeserializeOwned,
+{
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return T::default();
+    };
+    match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(e) => {
+            log::warn!("corrupt config {}: {e}", path.display());
+            let backup = path.with_extension("json.corrupt");
+            if !backup.exists() {
+                let _ = std::fs::copy(path, &backup);
+            }
+            T::default()
+        }
+    }
 }
 
 /// Publish the observation the forecast panel is showing so the Android
@@ -2122,19 +2208,11 @@ pub(crate) fn persist_current_conditions(
         "written_at": Utc::now().timestamp(),
     });
     let path = config_dir().join("current-conditions.json");
-    if let Some(parent) = path.parent()
-        && let Err(e) = std::fs::create_dir_all(parent)
-    {
-        log::debug!("could not create {}: {e}", parent.display());
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
         return;
-    }
-    match private_writer(&path) {
-        Ok(file) => {
-            if let Err(e) = serde_json::to_writer(file, &payload) {
-                log::warn!("could not persist current conditions: {e}");
-            }
-        }
-        Err(e) => log::debug!("could not open {}: {e}", path.display()),
+    };
+    if let Err(e) = write_config_atomic(&path, &bytes, true) {
+        log::warn!("could not persist current conditions: {e}");
     }
 }
 
@@ -2212,27 +2290,27 @@ fn ai_path() -> std::path::PathBuf {
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct AiPrefs {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     base_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     api_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     remember_key: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     gemini_api_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     gemini_model: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     gemini_voice: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     gemini_remember_key: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     live_ai_enabled: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     live_ai_speak: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     live_ai_consent: Option<bool>,
 }
 
@@ -2243,24 +2321,16 @@ fn ai_chat_path() -> std::path::PathBuf {
 }
 
 fn load_ai_chat() -> Vec<AiChatMessage> {
-    match std::fs::read_to_string(ai_chat_path()) {
-        Ok(s) => {
-            let mut messages: Vec<AiChatMessage> = serde_json::from_str(&s).unwrap_or_default();
-            if messages.len() > 60 {
-                let cut = messages.len() - 60;
-                messages.drain(..cut);
-            }
-            messages
-        }
-        Err(_) => Vec::new(),
+    let mut messages: Vec<AiChatMessage> = load_json_or_default(&ai_chat_path());
+    if messages.len() > 60 {
+        let cut = messages.len() - 60;
+        messages.drain(..cut);
     }
+    messages
 }
 
 fn load_ai_prefs() -> AiPrefs {
-    match std::fs::read_to_string(ai_path()) {
-        Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
-        Err(_) => AiPrefs::default(),
-    }
+    load_json_or_default(&ai_path())
 }
 
 fn ambient_path() -> std::path::PathBuf {
@@ -2269,21 +2339,18 @@ fn ambient_path() -> std::path::PathBuf {
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct AmbientPrefs {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     api_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     app_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     remember_keys: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     show: Option<bool>,
 }
 
 fn load_ambient_prefs() -> AmbientPrefs {
-    match std::fs::read_to_string(ambient_path()) {
-        Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
-        Err(_) => AmbientPrefs::default(),
-    }
+    load_json_or_default(&ambient_path())
 }
 
 fn synoptic_path() -> std::path::PathBuf {
@@ -2292,19 +2359,16 @@ fn synoptic_path() -> std::path::PathBuf {
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct SynopticPrefs {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     token: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     remember_token: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     show: Option<bool>,
 }
 
 fn load_synoptic_prefs() -> SynopticPrefs {
-    match std::fs::read_to_string(synoptic_path()) {
-        Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
-        Err(_) => SynopticPrefs::default(),
-    }
+    load_json_or_default(&synoptic_path())
 }
 
 fn site_default_path() -> std::path::PathBuf {
@@ -2334,10 +2398,7 @@ struct SitePrefs {
 }
 
 fn load_site_prefs() -> SitePrefs {
-    std::fs::read_to_string(site_default_path())
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    load_json_or_default(&site_default_path())
 }
 
 fn load_default_site() -> Option<String> {
@@ -2347,10 +2408,7 @@ fn load_default_site() -> Option<String> {
 }
 
 fn load_markers() -> Vec<MapMarker> {
-    match std::fs::read_to_string(markers_path()) {
-        Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
-        Err(_) => Vec::new(),
-    }
+    load_json_or_default(&markers_path())
 }
 
 impl AppState {
@@ -2362,13 +2420,6 @@ impl AppState {
 
     /// Persist the spoken-alert switches (best-effort).
     pub fn persist_voice_alerts(&self) {
-        let path = voice_alerts_path();
-        if let Some(parent) = path.parent()
-            && let Err(e) = std::fs::create_dir_all(parent)
-        {
-            log::warn!("voice alerts dir: {e}");
-            return;
-        }
         let prefs = VoiceAlertPrefs {
             enabled: self.voice_alerts,
             tornado: self.voice_tornado,
@@ -2381,7 +2432,7 @@ impl AppState {
             log::warn!("voice alerts serialize failed");
             return;
         };
-        if let Err(e) = std::fs::write(&path, text) {
+        if let Err(e) = write_config_atomic(&voice_alerts_path(), text.as_bytes(), false) {
             log::warn!("voice alerts write: {e}");
         }
     }
@@ -2389,16 +2440,9 @@ impl AppState {
     /// Write markers to disk (best-effort; a failed write is logged, not
     /// fatal — losing pins shouldn't lose the session).
     pub fn persist_markers(&self) {
-        let path = markers_path();
-        if let Some(parent) = path.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                log::warn!("markers dir: {e}");
-                return;
-            }
-        }
         match serde_json::to_string_pretty(&self.markers) {
             Ok(json) => {
-                if let Err(e) = std::fs::write(&path, json) {
+                if let Err(e) = write_config_atomic(&markers_path(), json.as_bytes(), false) {
                     log::warn!("markers write: {e}");
                 }
             }
@@ -2412,21 +2456,8 @@ impl AppState {
         let Ok(json) = serde_json::to_string_pretty(&self.ai_messages) else {
             return;
         };
-        let path = ai_chat_path();
-        if let Some(parent) = path.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                log::warn!("AI chat dir: {e}");
-                return;
-            }
-        }
-        use std::io::Write;
-        match private_writer(&path) {
-            Ok(mut file) => {
-                if let Err(e) = file.write_all(json.as_bytes()) {
-                    log::warn!("AI chat write: {e}");
-                }
-            }
-            Err(e) => log::warn!("AI chat open: {e}"),
+        if let Err(e) = write_config_atomic(&ai_chat_path(), json.as_bytes(), true) {
+            log::warn!("AI chat write: {e}");
         }
     }
 
@@ -2451,21 +2482,8 @@ impl AppState {
         let Ok(json) = serde_json::to_string_pretty(&prefs) else {
             return;
         };
-        let path = ai_path();
-        if let Some(parent) = path.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                log::warn!("AI settings dir: {e}");
-                return;
-            }
-        }
-        use std::io::Write;
-        match private_writer(&path) {
-            Ok(mut file) => {
-                if let Err(e) = file.write_all(json.as_bytes()) {
-                    log::warn!("AI settings write: {e}");
-                }
-            }
-            Err(e) => log::warn!("AI settings open: {e}"),
+        if let Err(e) = write_config_atomic(&ai_path(), json.as_bytes(), true) {
+            log::warn!("AI settings write: {e}");
         }
     }
 
@@ -2481,21 +2499,8 @@ impl AppState {
         let Ok(json) = serde_json::to_string_pretty(&prefs) else {
             return;
         };
-        let path = synoptic_path();
-        if let Some(parent) = path.parent()
-            && let Err(e) = std::fs::create_dir_all(parent)
-        {
-            log::warn!("synoptic settings dir: {e}");
-            return;
-        }
-        use std::io::Write;
-        match private_writer(&path) {
-            Ok(mut file) => {
-                if let Err(e) = file.write_all(json.as_bytes()) {
-                    log::warn!("synoptic settings write: {e}");
-                }
-            }
-            Err(e) => log::warn!("synoptic settings open: {e}"),
+        if let Err(e) = write_config_atomic(&synoptic_path(), json.as_bytes(), true) {
+            log::warn!("synoptic settings write: {e}");
         }
     }
 
@@ -2534,21 +2539,8 @@ impl AppState {
         let Ok(json) = serde_json::to_string_pretty(&prefs) else {
             return;
         };
-        let path = site_default_path();
-        if let Some(parent) = path.parent()
-            && let Err(e) = std::fs::create_dir_all(parent)
-        {
-            log::warn!("site settings dir: {e}");
-            return;
-        }
-        use std::io::Write;
-        match private_writer(&path) {
-            Ok(mut file) => {
-                if let Err(e) = file.write_all(json.as_bytes()) {
-                    log::warn!("site settings write: {e}");
-                }
-            }
-            Err(e) => log::warn!("site settings open: {e}"),
+        if let Err(e) = write_config_atomic(&site_default_path(), json.as_bytes(), true) {
+            log::warn!("site settings write: {e}");
         }
     }
 
@@ -2567,21 +2559,8 @@ impl AppState {
         let Ok(json) = serde_json::to_string_pretty(&prefs) else {
             return;
         };
-        let path = ambient_path();
-        if let Some(parent) = path.parent()
-            && let Err(e) = std::fs::create_dir_all(parent)
-        {
-            log::warn!("ambient settings dir: {e}");
-            return;
-        }
-        use std::io::Write;
-        match private_writer(&path) {
-            Ok(mut file) => {
-                if let Err(e) = file.write_all(json.as_bytes()) {
-                    log::warn!("ambient settings write: {e}");
-                }
-            }
-            Err(e) => log::warn!("ambient settings open: {e}"),
+        if let Err(e) = write_config_atomic(&ambient_path(), json.as_bytes(), true) {
+            log::warn!("ambient settings write: {e}");
         }
     }
 
@@ -2619,7 +2598,11 @@ impl AppState {
     pub fn display_volume_for(&self, moment: Moment) -> Option<Arc<Volume>> {
         let frame = self.current()?;
         if moment == Moment::StormRelativeVelocity {
-            return self.srm_cache.as_ref().map(|(_, v)| Arc::clone(v));
+            return self
+                .srm_cache
+                .as_ref()
+                .filter(|(_, v)| v.meta.site_id == self.site_id || v.meta.site_id == "UNKNOWN")
+                .map(|(_, v)| Arc::clone(v));
         }
         Some(Arc::clone(&frame.volume))
     }
@@ -2696,10 +2679,12 @@ impl AppState {
         if self.ring.iter().any(|f| f.volume_start == start) {
             return false; // duplicate
         }
-        // A live scrub hold pins the frame the user picked just like archive
-        // mode does. Without this, the next poll's scan would snap them back
-        // to the newest frame before the idle timer expires.
-        let holding_live = self.mode == Mode::Live && self.timeline_scrub_last_touch.is_some();
+        // A live scrub hold (or active loop playback) pins the frame the user
+        // is viewing just like archive mode does. Without this, the next poll's
+        // scan would snap them back to the newest frame mid-loop or before the
+        // idle timer expires.
+        let holding_live = self.mode == Mode::Live
+            && (self.timeline_scrub_last_touch.is_some() || self.loop_state == LoopState::Playing);
         let pos = self.ring.partition_point(|f| f.volume_start < start);
         let bytes = volume_bytes(&volume);
         if (self.mode != Mode::Live || holding_live)
@@ -2724,12 +2709,16 @@ impl AppState {
         // difference between a 5 GB overnight footprint and a ~3 GB one —
         // which matters because this app shares RAM (and, on this Intel GPU,
         // GEM/VRAM) with whatever else the desktop runs.
+        let mut evicted_new = false;
         while self.ring.len() > RING_CAPACITY
             || (self.ring.len() > MIN_RING_FRAMES && self.ring_bytes > self.ring_budget_bytes)
         {
             let Some(old) = self.ring.pop_front() else {
                 break;
             };
+            if old.volume_start == start {
+                evicted_new = true;
+            }
             self.ring_bytes = self.ring_bytes.saturating_sub(old.bytes);
             self.playhead = self.playhead.saturating_sub(1);
         }
@@ -2738,7 +2727,7 @@ impl AppState {
         } else {
             self.playhead = self.playhead.min(self.ring.len().saturating_sub(1));
         }
-        true
+        !evicted_new
     }
 
     /// A long background spell ended: start the resume catch-up strip,

@@ -33,6 +33,7 @@ final class GeminiLiveAudio {
 
     private static final Object MIC_LOCK = new Object();
     private static final Object PLAY_LOCK = new Object();
+    private static final Object TRACK_LOCK = new Object();
     private static final ArrayDeque<byte[]> sMicQueue = new ArrayDeque<>();
     private static final ArrayDeque<byte[]> sPlayQueue = new ArrayDeque<>();
 
@@ -40,7 +41,9 @@ final class GeminiLiveAudio {
     private static volatile boolean sCapturePaused;
     private static volatile float sLevel;
     private static volatile String sLastError;
-    /** Last time model audio was queued or played, for the echo gate. */
+    /** Generation bumped on flushPlayback so stale writes abort immediately. */
+    private static volatile int sFlushGen;
+    /** Last time model audio was queued or played (0L = none), for the echo gate. */
     private static volatile long sLastPlaybackNs;
     private static volatile AudioRecord sRecord;
     private static volatile AudioTrack sTrack;
@@ -48,6 +51,16 @@ final class GeminiLiveAudio {
     private static NoiseSuppressor sNs;
     private static Thread sCaptureThread;
     private static Thread sPlayThread;
+
+    // Independent speaker-only lane for one-shot Gemini alerts so an alert
+    // never clobbers or stops an active duplex Gemini Live voice session.
+    private static final Object ALERT_LOCK = new Object();
+    private static final Object ALERT_TRACK_LOCK = new Object();
+    private static final ArrayDeque<byte[]> sAlertQueue = new ArrayDeque<>();
+    private static volatile boolean sAlertRunning;
+    private static volatile String sAlertLastError;
+    private static volatile AudioTrack sAlertTrack;
+    private static Thread sAlertPlayThread;
 
     private GeminiLiveAudio() {
     }
@@ -132,23 +145,27 @@ final class GeminiLiveAudio {
         }
         synchronized (PLAY_LOCK) {
             sPlayQueue.clear();
+            sFlushGen++;
             PLAY_LOCK.notifyAll();
         }
         AudioRecord record = sRecord;
-        AudioTrack track = sTrack;
+        AudioTrack track;
+        synchronized (TRACK_LOCK) {
+            track = sTrack;
+            sTrack = null;
+            if (track != null) {
+                try {
+                    track.pause();
+                    track.flush();
+                    track.stop();
+                } catch (Exception ignored) {
+                }
+            }
+        }
         sRecord = null;
-        sTrack = null;
         if (record != null) {
             try {
                 record.stop();
-            } catch (Exception ignored) {
-            }
-        }
-        if (track != null) {
-            try {
-                track.pause();
-                track.flush();
-                track.stop();
             } catch (Exception ignored) {
             }
         }
@@ -158,13 +175,13 @@ final class GeminiLiveAudio {
         sPlayThread = null;
         if (mic != null) {
             try {
-                mic.join(600);
+                mic.join(1000);
             } catch (InterruptedException ignored) {
             }
         }
         if (play != null) {
             try {
-                play.join(600);
+                play.join(1000);
             } catch (InterruptedException ignored) {
             }
         }
@@ -175,9 +192,11 @@ final class GeminiLiveAudio {
             }
         }
         if (track != null) {
-            try {
-                track.release();
-            } catch (Exception ignored) {
+            synchronized (TRACK_LOCK) {
+                try {
+                    track.release();
+                } catch (Exception ignored) {
+                }
             }
         }
         if (sAec != null) {
@@ -197,6 +216,99 @@ final class GeminiLiveAudio {
         sLevel = 0f;
         sLastPlaybackNs = 0L;
         Log.i(TAG, "Gemini Live audio stopped");
+    }
+
+    /** Start the dedicated speaker-only lane for one-shot Gemini alerts. */
+    static void startAlertPlayback() {
+        synchronized (ALERT_TRACK_LOCK) {
+            if (sAlertRunning) {
+                return;
+            }
+            sAlertLastError = null;
+            try {
+                AudioTrack track = buildTrack();
+                if (track == null || track.getState() != AudioTrack.STATE_INITIALIZED) {
+                    if (track != null) {
+                        track.release();
+                    }
+                    throw new IllegalStateException("Alert AudioTrack could not initialize");
+                }
+                synchronized (ALERT_LOCK) {
+                    sAlertQueue.clear();
+                }
+                sAlertTrack = track;
+                sAlertRunning = true;
+                track.play();
+                sAlertPlayThread = new Thread(GeminiLiveAudio::alertPlayLoop, "gemini-alert-out");
+                sAlertPlayThread.start();
+                Log.i(TAG, "Gemini alert playback started (24 kHz out)");
+            } catch (Exception e) {
+                sAlertLastError = e.getMessage() == null ? e.toString() : e.getMessage();
+                Log.w(TAG, "Gemini alert playback start failed: " + e);
+                stopAlertPlayback();
+            }
+        }
+    }
+
+    static void stopAlertPlayback() {
+        AudioTrack track;
+        Thread play;
+        synchronized (ALERT_TRACK_LOCK) {
+            if (!sAlertRunning && sAlertTrack == null) {
+                return;
+            }
+            sAlertRunning = false;
+            synchronized (ALERT_LOCK) {
+                sAlertQueue.clear();
+                ALERT_LOCK.notifyAll();
+            }
+            track = sAlertTrack;
+            sAlertTrack = null;
+            if (track != null) {
+                try {
+                    track.pause();
+                    track.flush();
+                    track.stop();
+                } catch (Exception ignored) {
+                }
+            }
+            play = sAlertPlayThread;
+            sAlertPlayThread = null;
+        }
+        if (play != null) {
+            try {
+                play.join(1000);
+            } catch (InterruptedException ignored) {
+            }
+        }
+        if (track != null) {
+            try {
+                track.release();
+            } catch (Exception ignored) {
+            }
+        }
+        Log.i(TAG, "Gemini alert playback stopped");
+    }
+
+    static boolean isAlertRunning() {
+        return sAlertRunning;
+    }
+
+    static String lastAlertError() {
+        return sAlertLastError;
+    }
+
+    static void playAlert(byte[] pcm) {
+        if (pcm == null || pcm.length == 0) {
+            return;
+        }
+        synchronized (ALERT_LOCK) {
+            while (sAlertQueue.size() >= PLAY_QUEUE_MAX) {
+                sAlertQueue.removeFirst();
+            }
+            sAlertQueue.addLast(pcm);
+            ALERT_LOCK.notifyAll();
+        }
     }
 
     static void pauseCapture() {
@@ -254,7 +366,8 @@ final class GeminiLiveAudio {
                 sPlayQueue.removeFirst();
             }
             sPlayQueue.addLast(pcm);
-            sLastPlaybackNs = System.nanoTime();
+            long nowNs = System.nanoTime();
+            sLastPlaybackNs = nowNs == 0L ? 1L : nowNs;
             PLAY_LOCK.notifyAll();
         }
     }
@@ -269,16 +382,19 @@ final class GeminiLiveAudio {
     static void flushPlayback() {
         synchronized (PLAY_LOCK) {
             sPlayQueue.clear();
+            sFlushGen++;
             PLAY_LOCK.notifyAll();
         }
         sLastPlaybackNs = 0L;
-        AudioTrack track = sTrack;
-        if (track != null) {
-            try {
-                track.pause();
-                track.flush();
-                track.play();
-            } catch (Exception ignored) {
+        synchronized (TRACK_LOCK) {
+            AudioTrack track = sTrack;
+            if (track != null && sRunning) {
+                try {
+                    track.pause();
+                    track.flush();
+                    track.play();
+                } catch (Exception ignored) {
+                }
             }
         }
     }
@@ -383,7 +499,8 @@ final class GeminiLiveAudio {
             // discard captured chunks so the server never mistakes its own
             // voice for the user and cuts the answer off. The audio is still
             // read, so the record buffer stays live for the next turn.
-            if (System.nanoTime() - sLastPlaybackNs < 600_000_000L) {
+            long lastPlay = sLastPlaybackNs;
+            if (lastPlay != 0L && System.nanoTime() - lastPlay < 600_000_000L) {
                 sLevel = 0f;
                 continue;
             }
@@ -403,6 +520,7 @@ final class GeminiLiveAudio {
     private static void playLoop() {
         while (sRunning) {
             byte[] chunk;
+            int gen;
             synchronized (PLAY_LOCK) {
                 while (sRunning && sPlayQueue.isEmpty()) {
                     try {
@@ -415,17 +533,78 @@ final class GeminiLiveAudio {
                     return;
                 }
                 chunk = sPlayQueue.removeFirst();
+                gen = sFlushGen;
             }
             AudioTrack track = sTrack;
             if (track == null) {
                 return;
             }
             try {
-                track.write(chunk, 0, chunk.length);
-                sLastPlaybackNs = System.nanoTime();
+                int off = 0;
+                while (off < chunk.length && sRunning && gen == sFlushGen) {
+                    int n = track.write(chunk, off, chunk.length - off);
+                    if (n < 0) {
+                        if (sRunning && gen == sFlushGen) {
+                            sLastError = "Speaker write failed: error " + n;
+                        }
+                        return;
+                    }
+                    if (n == 0) {
+                        sleep(5);
+                        continue;
+                    }
+                    off += n;
+                    long nowNs = System.nanoTime();
+                    sLastPlaybackNs = nowNs == 0L ? 1L : nowNs;
+                }
             } catch (Exception e) {
-                if (sRunning) {
+                if (sRunning && gen == sFlushGen) {
                     sLastError = "Speaker write failed: " + e.getMessage();
+                }
+                return;
+            }
+        }
+    }
+
+    private static void alertPlayLoop() {
+        while (sAlertRunning) {
+            byte[] chunk;
+            synchronized (ALERT_LOCK) {
+                while (sAlertRunning && sAlertQueue.isEmpty()) {
+                    try {
+                        ALERT_LOCK.wait(250);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                }
+                if (!sAlertRunning) {
+                    return;
+                }
+                chunk = sAlertQueue.removeFirst();
+            }
+            AudioTrack track = sAlertTrack;
+            if (track == null) {
+                return;
+            }
+            try {
+                int off = 0;
+                while (off < chunk.length && sAlertRunning) {
+                    int n = track.write(chunk, off, chunk.length - off);
+                    if (n < 0) {
+                        if (sAlertRunning) {
+                            sAlertLastError = "Alert speaker write failed: error " + n;
+                        }
+                        return;
+                    }
+                    if (n == 0) {
+                        sleep(5);
+                        continue;
+                    }
+                    off += n;
+                }
+            } catch (Exception e) {
+                if (sAlertRunning) {
+                    sAlertLastError = "Alert speaker write failed: " + e.getMessage();
                 }
                 return;
             }

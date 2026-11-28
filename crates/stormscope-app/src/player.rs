@@ -33,6 +33,9 @@ pub fn open(app: &mut StormApp, video_id: &str, title: &str) -> Result<(), Strin
 
     #[cfg(not(target_os = "android"))]
     {
+        if app.video_embed.is_none() {
+            return Err("Embedded video player is unavailable on this system".into());
+        }
         app.state.youtube_player = Some(YouTubePlayer {
             id: video_id.to_string(),
             title: title.to_string(),

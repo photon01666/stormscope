@@ -61,8 +61,14 @@ Runtime requirements: Linux, Vulkan drivers, Wayland or X11. Build requirements:
 - When a release is superseded, delete its stale assets and draft releases on
   GitHub; keep the source tags for history.
 - Before a release: `cargo fmt --all --check`, `cargo test --workspace`,
-  `cargo build --release`, then bump the workspace version and CHANGELOG and
+  `cargo build --release`, then bump the relevant version(s) and CHANGELOG and
   tag the release commit.
+- Platform releases are versioned independently. Windows, Linux and Android
+  may have different version numbers, and an Android-only fix can ship just
+  the APK. Bump `versionCode`/`versionName` in
+  `android/app/build.gradle.kts`, keep `versionCode` monotonic, and note the
+  platform scope in the CHANGELOG; the desktop workspace version and artifacts
+  do not have to match the Android release.
 
 ## Reporting bugs
 

@@ -2,7 +2,7 @@
 
 **Fast native NEXRAD weather radar for Linux, Windows and Android.** Live Level II radar, rotatable 3D storm volumes, NWS warnings, storm tracks, weather stations, and optional AI forecasting.
 
-[![Latest release](https://img.shields.io/github/v/release/photon01666/stormscope?label=download&style=flat-square)](https://github.com/photon01666/stormscope/releases/latest)
+[![Latest release](https://img.shields.io/github/v/release/photon01666/stormscope?label=download&style=flat-square)](https://github.com/photon01666/stormscope/releases)
 ![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20%7C%20Android-blue?style=flat-square)
 ![Coverage](https://img.shields.io/badge/coverage-US%20NEXRAD-green?style=flat-square)
 [![CI](https://github.com/photon01666/stormscope/actions/workflows/ci.yml/badge.svg)](https://github.com/photon01666/stormscope/actions/workflows/ci.yml)
@@ -16,13 +16,18 @@
 
 ## Download
 
-**[Download the latest release →](https://github.com/photon01666/stormscope/releases/latest)**
+**[Download a release →](https://github.com/photon01666/stormscope/releases)**
 
 | Platform | Release file | Requirements |
 | --- | --- | --- |
 | **Linux** | `stormscope-<version>-linux-x86_64.AppImage` | x86_64, Vulkan, Wayland or X11, WebKitGTK 4.1 |
 | **Windows** | `stormscope-<version>-windows-x86_64-setup.exe` | Windows 10/11, x86_64, DX12, WebView2 runtime |
 | **Android** | `stormscope-<version>-android.apk` | Android 8+, arm64-v8a, YouTube app for video playback |
+
+> Platform releases are versioned independently. An Android-only fix can make
+> the Android APK newer than the Linux/Windows builds (for example, Android
+> 1.9.9 while Linux and Windows remain 1.9.8). Pick the newest release that has
+> a file for your platform.
 
 **Coverage:** the radar network is US NEXRAD — CONUS, Alaska, Hawaii, Guam and Puerto Rico. The basemap is worldwide. There is no macOS or iOS build.
 

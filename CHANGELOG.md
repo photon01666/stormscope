@@ -2,6 +2,8 @@
 
 ## v1.9.9 — 2026-12-13
 
+_Android-only release. Linux and Windows builds remain at v1.9.8._
+
 **Android stability**
 - Fixed the Storm Watch ANR on activity destroy. The service now runs in its own `:watch` process and the UI process exits cleanly instead of deadlocking in `GameActivity.terminateNativeCode()` (winit's Android backend never exits the native event loop on destroy). The watcher keeps polling and alerting while the app is closed, and swiping the app away no longer freezes it. Background Storm Watch alerts use the system TTS voice; the Gemini voice remains available for in-app speech.
 

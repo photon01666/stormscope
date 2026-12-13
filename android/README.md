@@ -43,6 +43,13 @@ The APK is `android/app/build/outputs/apk/debug/app-debug.apk`.
 ## Notes
 
 - Package: `com.stormscope.app`; minSdk 26; only `arm64-v8a` is built.
+- Storm Watch runs in the separate `:watch` process. The activity publishes its
+  GPS fix and foreground flag through
+  `files/config/stormscope/storm-watch-state.txt` (`StormWatchState`), because
+  SharedPreferences is not safe across processes. The activity process is
+  intentionally killed in `onDestroy`: winit's Android backend never exits the
+  native event loop on destroy, so calling `GameActivity.onDestroy()` would
+  deadlock `terminateNativeCode()` and ANR the watcher.
 - Cache/config live in the app's private storage (`files/cache`,
   `files/config`); the app has no storage permission and needs none.
 - INTERNET is the only permission. All data sources are HTTPS.

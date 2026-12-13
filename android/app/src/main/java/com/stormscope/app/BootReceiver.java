@@ -27,6 +27,16 @@ public class BootReceiver extends BroadcastReceiver {
         if (!prefs.getBoolean("storm_watch_enabled", false)) {
             return;
         }
+        // Seed the watcher's cross-process state with the last fix the UI
+        // persisted. StormWatchService lives in :watch and cannot read the UI
+        // process's cached SharedPreferences.
+        double lat = Double.longBitsToDouble(prefs.getLong(
+                "last_lat_bits", Double.doubleToRawLongBits(Double.NaN)));
+        double lon = Double.longBitsToDouble(prefs.getLong(
+                "last_lon_bits", Double.doubleToRawLongBits(Double.NaN)));
+        if (!Double.isNaN(lat) && !Double.isNaN(lon)) {
+            StormWatchState.write(context, new double[]{lat, lon}, false);
+        }
         try {
             StormWatchService.start(context);
             Log.i(TAG, "Storm Watch restarted after " + action);

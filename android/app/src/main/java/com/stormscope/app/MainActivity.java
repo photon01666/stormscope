@@ -16,6 +16,8 @@ import android.location.LocationManager;
 import android.media.AudioAttributes;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.Settings;
@@ -80,7 +82,27 @@ public class MainActivity extends GameActivity {
     private static LocationListener sListener;
     private static boolean sPermissionAsked;
     private static SharedPreferences sPrefs;
+    private static Context sContext;
     private static volatile boolean sForeground;
+
+    /**
+     * Refresh the watcher's foreground flag while the UI is open. The service
+     * runs in :watch, so it cannot see {@link #sForeground}; a heartbeat lets
+     * it distinguish "app open" from "UI process died without calling onPause".
+     */
+    private static final long STORM_WATCH_HEARTBEAT_MS = 60_000L;
+    private static final long STORM_WATCH_LOCATION_WRITE_MS = 30_000L;
+    private static long sLastStormWatchLocationWrite;
+    private static final Handler sStormWatchHeartbeat = new Handler(Looper.getMainLooper());
+    private static final Runnable sStormWatchHeartbeatTick = new Runnable() {
+        @Override
+        public void run() {
+            if (sForeground) {
+                writeStormWatchState();
+                sStormWatchHeartbeat.postDelayed(this, STORM_WATCH_HEARTBEAT_MS);
+            }
+        }
+    };
 
     /** Soft-keyboard height in px, straight from GameActivity's IME insets. */
     private static volatile int sImeInset;
@@ -114,10 +136,12 @@ public class MainActivity extends GameActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        sContext = getApplicationContext();
         sPendingAiBrief = getIntent() != null
                 && getIntent().getBooleanExtra(EXTRA_AI_BRIEF, false);
         sPendingAlertId = getIntent() == null ? null : getIntent().getStringExtra(EXTRA_ALERT_ID);
         sPrefs = getSharedPreferences("stormscope", MODE_PRIVATE);
+        seedStormWatchState();
         startLocation(false);
         initTts();
         if (sPrefs.getBoolean("storm_watch_enabled", false)) {
@@ -134,6 +158,9 @@ public class MainActivity extends GameActivity {
         super.onResume();
         sForeground = true;
         nativeSetForeground(true);
+        writeStormWatchState();
+        sStormWatchHeartbeat.removeCallbacks(sStormWatchHeartbeatTick);
+        sStormWatchHeartbeat.postDelayed(sStormWatchHeartbeatTick, STORM_WATCH_HEARTBEAT_MS);
         // The first onResume is the launch itself. Later ones mean the app was
         // paused in the background; Rust uses this to catch the live radar up.
         if (sHasResumed) {
@@ -155,6 +182,8 @@ public class MainActivity extends GameActivity {
     protected void onPause() {
         sForeground = false;
         sPausedAtElapsed = SystemClock.elapsedRealtime();
+        sStormWatchHeartbeat.removeCallbacks(sStormWatchHeartbeatTick);
+        writeStormWatchState();
         nativeSetForeground(false);
         // Free the microphone as soon as the app leaves the foreground; the
         // Gemini Live WebSocket can stay connected for a short background
@@ -397,27 +426,24 @@ public class MainActivity extends GameActivity {
         super.onBackPressed();
     }
 
-    /** True while the game window is resumed; the service stays silent then. */
-    public static boolean isAppForeground() {
-        return sForeground;
-    }
-
     @Override
     protected void onDestroy() {
-        // A configuration change recreates this Activity in the same process;
-        // the native eframe thread must survive that. A real destroy (swiped
-        // from Recents, Back, task removed) leaves the old native event loop
-        // and its background threads alive in a process with no window, which
-        // makes the next launch hang on a black screen. End the process so the
-        // next open starts a fresh native loop.
-        boolean recreated = isChangingConfigurations();
+        // GameActivity.onDestroy() calls terminateNativeCode(), which waits for
+        // the Rust ALooper thread to return from android_main. winit 0.30's
+        // Android backend ignores MainEvent::Destroy, so that thread never
+        // exits and the UI thread deadlocks -- the pending Storm Watch service
+        // start then ANRs after 20 seconds. Storm Watch lives in its own
+        // :watch process, so there is nothing in this process worth keeping
+        // alive: stop the UI-only resources and end the process for a clean
+        // relaunch instead of calling super.onDestroy().
+        sForeground = false;
+        sStormWatchHeartbeat.removeCallbacks(sStormWatchHeartbeatTick);
+        writeStormWatchState();
         closeVideo();
         sLivePendingStart = false;
         sLivePermissionPending = false;
         GeminiLiveAudio.stop();
-        if (!StormWatchService.isRunning()) {
-            GeminiLiveAudio.stopAlertPlayback();
-        }
+        GeminiLiveAudio.stopAlertPlayback();
         TextToSpeech tts = sTts;
         sTts = null;
         sTtsReady = false;
@@ -428,18 +454,8 @@ public class MainActivity extends GameActivity {
             } catch (Exception ignored) {
             }
         }
-        if (!recreated && !StormWatchService.isRunning()) {
-            // Do this before GameActivity.onDestroy: that call blocks in
-            // terminateNativeCode waiting for the Rust ALooper thread, which
-            // never exits on a task removal — the old code ANR'd here and the
-            // next launch hung on a black screen. Skip killing the process when
-            // the foreground Storm Watch service is active in this process so
-            // swiping the app away does not terminate background alert polling.
-            Log.i(TAG, "MainActivity destroyed; exiting process for a clean relaunch");
-            android.os.Process.killProcess(android.os.Process.myPid());
-            return;
-        }
-        super.onDestroy();
+        Log.i(TAG, "MainActivity destroyed; exiting process for a clean relaunch");
+        android.os.Process.killProcess(android.os.Process.myPid());
     }
 
     @Override
@@ -832,6 +848,43 @@ public class MainActivity extends GameActivity {
                             Double.doubleToRawLongBits(location.getLongitude()))
                     .putLong("last_fix_ms", System.currentTimeMillis())
                     .apply();
+        }
+        // The watcher polls once a minute; writing every 3-5 s GPS callback
+        // would be needless main-thread disk I/O. onPause/onDestroy force the
+        // final fix, so a 30 s cadence still leaves the service with a fresh
+        // point when the app closes.
+        long now = SystemClock.elapsedRealtime();
+        if (sLastStormWatchLocationWrite == 0
+                || now - sLastStormWatchLocationWrite >= STORM_WATCH_LOCATION_WRITE_MS) {
+            sLastStormWatchLocationWrite = now;
+            writeStormWatchState();
+        }
+    }
+
+    /** Publish the latest fix and visibility for the isolated :watch service. */
+    private static void writeStormWatchState() {
+        StormWatchState.write(sContext, sLocation, sForeground);
+    }
+
+    /**
+     * Seed the watcher's state from the persisted fix after an update. Only do
+     * this when the state file has no fix yet: it may already be newer than
+     * the SharedPreferences copy.
+     */
+    private static void seedStormWatchState() {
+        if (sContext == null || sPrefs == null) {
+            return;
+        }
+        StormWatchState.Snapshot state = StormWatchState.read(sContext);
+        if (!Double.isNaN(state.lat) && !Double.isNaN(state.lon)) {
+            return;
+        }
+        double lat = Double.longBitsToDouble(sPrefs.getLong(
+                "last_lat_bits", Double.doubleToRawLongBits(Double.NaN)));
+        double lon = Double.longBitsToDouble(sPrefs.getLong(
+                "last_lon_bits", Double.doubleToRawLongBits(Double.NaN)));
+        if (!Double.isNaN(lat) && !Double.isNaN(lon)) {
+            StormWatchState.write(sContext, new double[]{lat, lon}, sForeground);
         }
     }
 

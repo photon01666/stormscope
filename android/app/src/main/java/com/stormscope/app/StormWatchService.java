@@ -17,6 +17,7 @@ import android.media.AudioAttributes;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.speech.tts.TextToSpeech;
 import android.util.Log;
 import android.view.View;
@@ -51,12 +52,21 @@ import java.util.concurrent.TimeUnit;
  * Opt-in Storm Watch: a foreground service that keeps polling the last GPS
  * point while Stormscope is closed and speaks new warnings/watches with its
  * own TTS engine. The foreground notification is the only persistent UI.
+ *
+ * Runs in the isolated :watch process (see AndroidManifest.xml), so tearing
+ * down the GameActivity and its native event loop can never ANR the watcher.
  */
 public class StormWatchService extends Service {
     static final String ACTION_START = "com.stormscope.app.STORM_WATCH_START";
     static final String ACTION_STOP = "com.stormscope.app.STORM_WATCH_STOP";
     private static final String TAG = "stormscope";
-    private static final String PREFS = "stormscope";
+    /**
+     * Service-local preferences. The service runs in the :watch process, so
+     * it must not share a SharedPreferences file with the UI process: Android
+     * caches one copy per process and concurrent writers clobber each other.
+     * The UI's cross-process GPS/visibility state lives in StormWatchState.
+     */
+    private static final String PREFS = "storm_watch";
     private static final String CHANNEL = "storm_watch";
     /// High-importance channel for per-alert popups (heads-up + sound).
     private static final String ALERT_CHANNEL = "severe_alerts";
@@ -64,19 +74,14 @@ public class StormWatchService extends Service {
     private static final int MAX_ALERT_NOTIFS = 6;
     private static final int NOTIFICATION_ID = 0x5701;
     private static final long POLL_SECONDS = 60;
+    /**
+     * The UI writes a foreground heartbeat every 60 s while it is open. Two
+     * missed heartbeats mean the UI process died without calling onPause, so
+     * the watcher should treat itself as background and speak alerts.
+     */
+    private static final long FOREGROUND_STALE_MS = 2 * 60_000L;
     private static final double RADIUS_KM = 50.0 * 1.609344;
     private static final int MAX_SPOKEN = 3;
-
-    static {
-        try {
-            System.loadLibrary("stormscope_android");
-        } catch (Throwable error) {
-            Log.w(TAG, "Gemini alert library unavailable: " + error);
-        }
-    }
-
-    /** One-shot Gemini speech; returns false when unavailable so TTS falls back. */
-    private static native boolean nativeSpeakGemini(String configJson, String text);
 
     private final DateTimeFormatter timeFmt =
             DateTimeFormatter.ofPattern("h:mm a", Locale.US);
@@ -86,12 +91,6 @@ public class StormWatchService extends Service {
     /** Latest condition code, used to pick the animated notification glyph. */
     private volatile int lastWeatherCode = -1;
     private volatile boolean lastIsDay = true;
-    private static volatile boolean sRunning;
-
-    /** True while the Storm Watch foreground service is alive. */
-    public static boolean isRunning() {
-        return sRunning;
-    }
 
     /** Safe string getter that treats JSON null as missing rather than `"null"`. */
     private static String optStr(JSONObject obj, String key, String fallback) {
@@ -136,7 +135,6 @@ public class StormWatchService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        sRunning = true;
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         main = new Handler(Looper.getMainLooper());
         createChannel();
@@ -157,17 +155,25 @@ public class StormWatchService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
+        // A real start intent means the user (or BootReceiver) enabled Storm
+        // Watch. Keep the service-local preference in sync so a sticky restart
+        // with a null intent resumes, while a disabled watcher stays stopped.
+        if (intent != null) {
+            prefs.edit().putBoolean("storm_watch_enabled", true).apply();
+        }
         if (!prefs.getBoolean("storm_watch_enabled", false)) {
             stopSelf();
             return START_NOT_STICKY;
         }
+        // Re-announce the foreground notification: MainActivity starts this
+        // service with startForegroundService on every launch.
+        startForeground(NOTIFICATION_ID, notification(weatherLine == null ? "" : weatherLine));
         startPolling();
         return START_STICKY;
     }
 
     @Override
     public void onDestroy() {
-        sRunning = false;
         polling = false;
         if (poller != null) {
             poller.shutdownNow();
@@ -471,21 +477,9 @@ public class StormWatchService extends Service {
         if (text == null || text.trim().isEmpty()) {
             return;
         }
-        GeminiPrefs gemini = readGeminiPrefs();
-        if (!gemini.apiKey.isEmpty()) {
-            try {
-                JSONObject config = new JSONObject()
-                        .put("api_key", gemini.apiKey)
-                        .put("model", gemini.model)
-                        .put("voice", gemini.voice);
-                if (nativeSpeakGemini(config.toString(), text)) {
-                    Log.i(TAG, "Storm Watch speaking via Gemini: " + text);
-                    return;
-                }
-            } catch (Throwable error) {
-                Log.w(TAG, "Gemini alert speech unavailable: " + error);
-            }
-        }
+        // The watcher runs in the isolated :watch process, where the UI's
+        // native Gemini audio bridge is not available. Background alerts use
+        // the system TTS engine.
         synchronized (pendingSpeech) {
             if (!ttsReady || tts == null) {
                 if (pendingSpeech.size() >= 8) {
@@ -521,10 +515,23 @@ public class StormWatchService extends Service {
             stopSelf();
             return;
         }
-        double lat = Double.longBitsToDouble(
-                prefs.getLong("last_lat_bits", Double.doubleToRawLongBits(Double.NaN)));
-        double lon = Double.longBitsToDouble(
-                prefs.getLong("last_lon_bits", Double.doubleToRawLongBits(Double.NaN)));
+        // The UI process owns the GPS fix and the foreground flag; it writes
+        // them to StormWatchState because this service lives in :watch.
+        StormWatchState.Snapshot state = StormWatchState.read(this);
+        double lat = state.lat;
+        double lon = state.lon;
+        if (Double.isNaN(lat) || Double.isNaN(lon)) {
+            // Upgrade fallback for a service that previously used the UI's
+            // SharedPreferences. The state file is seeded on the next launch.
+            lat = Double.longBitsToDouble(
+                    prefs.getLong("last_lat_bits", Double.doubleToRawLongBits(Double.NaN)));
+            lon = Double.longBitsToDouble(
+                    prefs.getLong("last_lon_bits", Double.doubleToRawLongBits(Double.NaN)));
+        }
+        long foregroundAge = SystemClock.elapsedRealtime() - state.writtenAtMs;
+        boolean appForeground = state.foreground
+                && foregroundAge >= 0
+                && foregroundAge < FOREGROUND_STALE_MS;
         // Optional point override (used to verify popups against a real
         // warning without moving the device's GPS fix).
         double oLat = Double.longBitsToDouble(
@@ -624,7 +631,7 @@ public class StormWatchService extends Service {
             }
             postAlert(a);
         }
-        if (MainActivity.isAppForeground()) {
+        if (appForeground) {
             // The app came back while this poll was in flight; its own TTS
             // owns foreground announcements.
             return;
@@ -955,35 +962,6 @@ public class StormWatchService extends Service {
         return names[idx];
     }
 
-    private GeminiPrefs readGeminiPrefs() {
-        GeminiPrefs out = new GeminiPrefs();
-        File file = new File(getFilesDir(), "config/stormscope/ai.json");
-        if (!file.isFile()) {
-            return out;
-        }
-        try (FileInputStream in = new FileInputStream(file)) {
-            byte[] bytes = new byte[(int) file.length()];
-            int read = in.read(bytes);
-            if (read <= 0) {
-                return out;
-            }
-            JSONObject json = new JSONObject(new String(bytes, 0, read, StandardCharsets.UTF_8));
-            out.apiKey = optStr(json, "gemini_api_key", "").trim();
-            out.model = optStr(json, "gemini_model",
-                    "gemini-3.8-live-extended-thinking").trim();
-            out.voice = optStr(json, "gemini_voice", "Aoede").trim();
-            if (out.model.isEmpty()) {
-                out.model = "gemini-3.8-live-extended-thinking";
-            }
-            if (out.voice.isEmpty()) {
-                out.voice = "Aoede";
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "Storm Watch cannot read Gemini settings: " + e);
-        }
-        return out;
-    }
-
     private VoicePrefs readVoicePrefs() {
         VoicePrefs out = new VoicePrefs();
         File file = new File(getFilesDir(),
@@ -1194,12 +1172,6 @@ public class StormWatchService extends Service {
             this.expires = expires;
             this.instruction = instruction;
         }
-    }
-
-    private static final class GeminiPrefs {
-        String apiKey = "";
-        String model = "gemini-3.8-live-extended-thinking";
-        String voice = "Aoede";
     }
 
     private static final class VoicePrefs {

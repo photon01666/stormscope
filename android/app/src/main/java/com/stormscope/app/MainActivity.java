@@ -32,6 +32,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
+import android.widget.Toast;
 
 import java.util.ArrayDeque;
 import java.util.Locale;
@@ -137,18 +138,39 @@ public class MainActivity extends GameActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         sContext = getApplicationContext();
-        sPendingAiBrief = getIntent() != null
-                && getIntent().getBooleanExtra(EXTRA_AI_BRIEF, false);
-        sPendingAlertId = getIntent() == null ? null : getIntent().getStringExtra(EXTRA_ALERT_ID);
+        Intent launch = getIntent();
+        sPendingAiBrief = launch != null && launch.getBooleanExtra(EXTRA_AI_BRIEF, false);
+        sPendingAlertId = launch == null ? null : launch.getStringExtra(EXTRA_ALERT_ID);
+        if (launch != null) {
+            // Consume the tap extras so an activity recreation cannot reopen
+            // the forecast or an old alert.
+            launch.removeExtra(EXTRA_AI_BRIEF);
+            launch.removeExtra(EXTRA_ALERT_ID);
+            setIntent(launch);
+        }
         sPrefs = getSharedPreferences("stormscope", MODE_PRIVATE);
+        if (StormWatchState.takeDisabled(this)) {
+            // The user stopped the watcher from its notification, possibly
+            // while this process was not running.
+            sPrefs.edit().putBoolean("storm_watch_enabled", false).apply();
+        }
         seedStormWatchState();
         startLocation(false);
         initTts();
         if (sPrefs.getBoolean("storm_watch_enabled", false)) {
-            try {
-                StormWatchService.start(this);
-            } catch (Exception e) {
-                Log.w(TAG, "Storm Watch could not start: " + e);
+            if (StormWatchService.notificationsEnabled(this)) {
+                try {
+                    StormWatchService.start(this);
+                } catch (Exception e) {
+                    Log.w(TAG, "Storm Watch could not start: " + e);
+                }
+            } else {
+                // Never let the watcher run invisibly: with notifications off
+                // its only UI is gone and every alert would be dropped.
+                sPrefs.edit().putBoolean("storm_watch_enabled", false).apply();
+                Toast.makeText(this,
+                        "Storm Watch is off because notifications are disabled",
+                        Toast.LENGTH_LONG).show();
             }
         }
     }
@@ -200,11 +222,17 @@ public class MainActivity extends GameActivity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        setIntent(intent);
-        if (intent != null && intent.getBooleanExtra(EXTRA_AI_BRIEF, false)) {
-            sPendingAiBrief = true;
+        if (intent != null) {
+            if (intent.getBooleanExtra(EXTRA_AI_BRIEF, false)) {
+                sPendingAiBrief = true;
+            }
+            sPendingAlertId = intent.getStringExtra(EXTRA_ALERT_ID);
+            intent.removeExtra(EXTRA_AI_BRIEF);
+            intent.removeExtra(EXTRA_ALERT_ID);
+        } else {
+            sPendingAlertId = null;
         }
-        sPendingAlertId = intent == null ? null : intent.getStringExtra(EXTRA_ALERT_ID);
+        setIntent(intent);
     }
 
     /**
@@ -657,11 +685,16 @@ public class MainActivity extends GameActivity {
         } else if (requestCode == NOTIFICATION_REQUEST && sPrefs != null) {
             boolean granted = grantResults.length > 0
                     && grantResults[0] == PackageManager.PERMISSION_GRANTED;
-            if (granted && sPrefs.getBoolean("storm_watch_enabled", false)) {
+            if (granted) {
+                StormWatchState.clearDisabled(this);
+                sPrefs.edit().putBoolean("storm_watch_enabled", true).apply();
                 startStormWatch();
-            } else if (!granted) {
+            } else {
                 sPrefs.edit().putBoolean("storm_watch_enabled", false).apply();
                 Log.w(TAG, "Notification permission denied; Storm Watch not started");
+                Toast.makeText(this,
+                        "Storm Watch needs notification permission to run",
+                        Toast.LENGTH_LONG).show();
             }
         } else if (requestCode == AUDIO_REQUEST) {
             sLivePermissionPending = false;
@@ -689,18 +722,23 @@ public class MainActivity extends GameActivity {
         if (sPrefs == null) {
             sPrefs = getSharedPreferences("stormscope", MODE_PRIVATE);
         }
-        sPrefs.edit().putBoolean("storm_watch_enabled", enabled).apply();
         if (enabled) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                     && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                     != PackageManager.PERMISSION_GRANTED) {
+                // Do not persist "on" until the permission is granted; if the
+                // process dies while the dialog is up the watcher must not come
+                // back invisible on the next launch.
                 requestPermissions(
                         new String[]{Manifest.permission.POST_NOTIFICATIONS},
                         NOTIFICATION_REQUEST);
             } else {
+                StormWatchState.clearDisabled(this);
+                sPrefs.edit().putBoolean("storm_watch_enabled", true).apply();
                 startStormWatch();
             }
         } else {
+            sPrefs.edit().putBoolean("storm_watch_enabled", false).apply();
             StormWatchService.stop(this);
         }
     }
@@ -876,7 +914,19 @@ public class MainActivity extends GameActivity {
             return;
         }
         StormWatchState.Snapshot state = StormWatchState.read(sContext);
-        if (!Double.isNaN(state.lat) && !Double.isNaN(state.lon)) {
+        long now = SystemClock.elapsedRealtime();
+        boolean stateFresh = !Double.isNaN(state.lat) && !Double.isNaN(state.lon)
+                && state.writtenAtMs > 0
+                && now - state.writtenAtMs >= 0
+                && now - state.writtenAtMs < StormWatchState.MAX_FIX_AGE_MS;
+        if (stateFresh) {
+            return;
+        }
+        long lastFix = sPrefs.getLong("last_fix_ms", 0L);
+        if (lastFix <= 0L
+                || System.currentTimeMillis() - lastFix > StormWatchState.MAX_FIX_AGE_MS) {
+            // Too old to be trusted after a reboot or a long background spell.
+            StormWatchState.clear(sContext);
             return;
         }
         double lat = Double.longBitsToDouble(sPrefs.getLong(

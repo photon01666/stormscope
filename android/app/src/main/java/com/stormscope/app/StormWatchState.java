@@ -27,6 +27,10 @@ final class StormWatchState {
     private static final String TAG = "stormscope";
     private static final String DIR = "config/stormscope";
     private static final String FILE = "storm-watch-state.txt";
+    /** Written when the user stops the watcher from the notification. */
+    private static final String DISABLED_FILE = "storm-watch-disabled.txt";
+    /** How old the last fix may be before it is no longer trusted. */
+    static final long MAX_FIX_AGE_MS = 6 * 60 * 60_000L;
 
     final double lat;
     final double lon;
@@ -86,6 +90,70 @@ final class StormWatchState {
                     Log.w(TAG, "Storm Watch state fallback write failed: " + e);
                 }
             }
+        }
+    }
+
+    /** UI or boot process: forget the last fix so the service waits for a fresh one. */
+    static synchronized void clear(Context context) {
+        if (context == null) {
+            return;
+        }
+        File file = new File(new File(context.getFilesDir(), DIR), FILE);
+        if (file.isFile() && !file.delete()) {
+            Log.w(TAG, "Storm Watch state clear failed");
+        }
+    }
+
+    /**
+     * Service process: the user stopped the watcher from its notification.
+     * The UI process may hold a stale "enabled" preference, so the intent to
+     * stop travels through this file instead of a cross-process pref write.
+     */
+    static synchronized void markDisabled(Context context) {
+        if (context == null) {
+            return;
+        }
+        File dir = new File(context.getFilesDir(), DIR);
+        if (!dir.isDirectory() && !dir.mkdirs()) {
+            Log.w(TAG, "Storm Watch disabled marker directory unavailable");
+            return;
+        }
+        try (FileOutputStream out = new FileOutputStream(new File(dir, DISABLED_FILE))) {
+            out.write('1');
+        } catch (IOException e) {
+            Log.w(TAG, "Storm Watch disabled marker write failed: " + e);
+        }
+    }
+
+    /** UI or boot process: true while a stop request is waiting to be applied. */
+    static synchronized boolean isDisabled(Context context) {
+        return context != null
+                && new File(new File(context.getFilesDir(), DIR), DISABLED_FILE).isFile();
+    }
+
+    /** UI process: consume a pending stop request. */
+    static synchronized boolean takeDisabled(Context context) {
+        if (context == null) {
+            return false;
+        }
+        File file = new File(new File(context.getFilesDir(), DIR), DISABLED_FILE);
+        if (!file.isFile()) {
+            return false;
+        }
+        if (!file.delete()) {
+            Log.w(TAG, "Storm Watch disabled marker clear failed");
+        }
+        return true;
+    }
+
+    /** UI process: discard a stale stop request after the user re-enables. */
+    static synchronized void clearDisabled(Context context) {
+        if (context == null) {
+            return;
+        }
+        File file = new File(new File(context.getFilesDir(), DIR), DISABLED_FILE);
+        if (file.isFile() && !file.delete()) {
+            Log.w(TAG, "Storm Watch disabled marker clear failed");
         }
     }
 

@@ -1,5 +1,6 @@
 package com.stormscope.app;
 
+import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -13,7 +14,12 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.content.pm.ServiceInfo;
 import android.media.AudioAttributes;
+import android.net.Uri;
+import android.service.notification.StatusBarNotification;
+import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -59,6 +65,7 @@ import java.util.concurrent.TimeUnit;
 public class StormWatchService extends Service {
     static final String ACTION_START = "com.stormscope.app.STORM_WATCH_START";
     static final String ACTION_STOP = "com.stormscope.app.STORM_WATCH_STOP";
+    static final String ACTION_REPOST = "com.stormscope.app.STORM_WATCH_REPOST";
     private static final String TAG = "stormscope";
     /**
      * Service-local preferences. The service runs in the :watch process, so
@@ -73,13 +80,24 @@ public class StormWatchService extends Service {
     /// Cap so one multi-product outbreak can't flood the shade.
     private static final int MAX_ALERT_NOTIFS = 6;
     private static final int NOTIFICATION_ID = 0x5701;
+    private static final String ALERT_TAG_PREFIX = "storm-alert:";
+    private static final int ALERT_NOTIFICATION_ID = 2;
+    private static final int REPOST_REQUEST_CODE = 2;
     private static final long POLL_SECONDS = 60;
+    /** The persistent notification stops claiming current weather past this age. */
+    private static final long WEATHER_LINE_STALE_MS = 30 * 60_000L;
     /**
      * The UI writes a foreground heartbeat every 60 s while it is open. Two
      * missed heartbeats mean the UI process died without calling onPause, so
      * the watcher should treat itself as background and speak alerts.
      */
     private static final long FOREGROUND_STALE_MS = 2 * 60_000L;
+    /**
+     * A station observation older than this is no longer presented as
+     * "current": the notification falls back to Open-Meteo rather than
+     * repeating last hour's temperature/sky.
+     */
+    private static final long OBSERVATION_FRESH_MS = 10 * 60_000L;
     private static final double RADIUS_KM = 50.0 * 1.609344;
     private static final int MAX_SPOKEN = 3;
 
@@ -91,6 +109,15 @@ public class StormWatchService extends Service {
     /** Latest condition code, used to pick the animated notification glyph. */
     private volatile int lastWeatherCode = -1;
     private volatile boolean lastIsDay = true;
+    /** Wall-clock time of the last successful weather line. */
+    private volatile long weatherLineAtMs;
+    /** True once this instance has successfully promoted to the foreground. */
+    private volatile boolean foregroundStarted;
+    /** Signature of the last notification actually posted. */
+    private volatile String renderedSignature;
+    /** Night glyph cached by lunar-phase bucket. */
+    private Bitmap cachedMoonBitmap;
+    private int cachedMoonBucket = Integer.MIN_VALUE;
 
     /** Safe string getter that treats JSON null as missing rather than `"null"`. */
     private static String optStr(JSONObject obj, String key, String fallback) {
@@ -113,6 +140,8 @@ public class StormWatchService extends Service {
     private volatile double nwsTemperatureC = Double.NaN;
     private volatile double nwsWindKmh = Double.NaN;
     private volatile double nwsWindDirectionDeg = Double.NaN;
+    /** When the station measurements were last refreshed. */
+    private volatile long nwsMeasuredAt;
     /** Day/night flag from the NWS observation's icon path. */
     private volatile boolean nwsIsDay = true;
 
@@ -120,6 +149,7 @@ public class StormWatchService extends Service {
     private Handler main;
     private ScheduledExecutorService poller;
     private volatile boolean polling;
+    private volatile boolean destroyed;
     private volatile boolean ttsReady;
     private volatile TextToSpeech tts;
 
@@ -129,7 +159,47 @@ public class StormWatchService extends Service {
     }
 
     public static void stop(Context context) {
-        context.stopService(new Intent(context, StormWatchService.class));
+        // Deliver ACTION_STOP so the service clears its own (service-process)
+        // enable flag before dying. A bare stopService leaves that flag set,
+        // which made the two preference copies drift apart.
+        Intent intent = new Intent(context, StormWatchService.class).setAction(ACTION_STOP);
+        try {
+            context.startForegroundService(intent);
+        } catch (Exception e) {
+            // Starting a foreground service from the background is refused on
+            // Android 12+. Still leave a marker so the UI reconciles its flag.
+            StormWatchState.markDisabled(context);
+            context.stopService(new Intent(context, StormWatchService.class));
+        }
+    }
+
+    /**
+     * True when the persistent notification can actually be shown: the
+     * runtime permission (API 33+), the app-wide switch, and the channel are
+     * all live. Running the watcher while this is false silently drops every
+     * alert, so callers must not start it.
+     */
+    static boolean notificationsEnabled(Context context) {
+        if (context == null) {
+            return false;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            return false;
+        }
+        NotificationManager nm = context.getSystemService(NotificationManager.class);
+        if (nm == null || !nm.areNotificationsEnabled()) {
+            return false;
+        }
+        NotificationChannel channel = nm.getNotificationChannel(CHANNEL);
+        if (channel != null && channel.getImportance() == NotificationManager.IMPORTANCE_NONE) {
+            return false;
+        }
+        // The per-alert channel must also be live, or warnings are invisible
+        // even though the persistent notification still shows.
+        NotificationChannel alerts = nm.getNotificationChannel(ALERT_CHANNEL);
+        return alerts == null || alerts.getImportance() != NotificationManager.IMPORTANCE_NONE;
     }
 
     @Override
@@ -138,7 +208,6 @@ public class StormWatchService extends Service {
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         main = new Handler(Looper.getMainLooper());
         createChannel();
-        startForeground(NOTIFICATION_ID, notification(""));
         initTts();
         poller = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "storm-watch");
@@ -149,11 +218,34 @@ public class StormWatchService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+        String action = intent == null ? null : intent.getAction();
+        if (ACTION_STOP.equals(action)) {
+            promoteBeforeStopIfNeeded();
             prefs.edit().putBoolean("storm_watch_enabled", false).apply();
+            // The UI process owns its own enable flag; leave a marker it can
+            // consume so the next app launch does not restart the watcher.
+            StormWatchState.markDisabled(this);
+            cancelAlertNotifications();
             stopForeground(STOP_FOREGROUND_REMOVE);
+            foregroundStarted = false;
             stopSelf();
             return START_NOT_STICKY;
+        }
+        if (ACTION_REPOST.equals(action)) {
+            // Android 14+ lets the user dismiss the ongoing notification. Only
+            // repost from an instance that is already foreground: a delete
+            // intent delivered to a freshly created background service must
+            // not attempt a foreground promotion.
+            if (!prefs.getBoolean("storm_watch_enabled", false)
+                    || !notificationsEnabled(this)
+                    || !foregroundStarted) {
+                cancelPersistentNotification();
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+            WeatherDisplay display = currentWeather();
+            updateNotification(display.line, display.code, display.isDay, true);
+            return START_STICKY;
         }
         // A real start intent means the user (or BootReceiver) enabled Storm
         // Watch. Keep the service-local preference in sync so a sticky restart
@@ -162,22 +254,67 @@ public class StormWatchService extends Service {
             prefs.edit().putBoolean("storm_watch_enabled", true).apply();
         }
         if (!prefs.getBoolean("storm_watch_enabled", false)) {
+            promoteBeforeStopIfNeeded();
             stopSelf();
             return START_NOT_STICKY;
         }
-        // Re-announce the foreground notification: MainActivity starts this
-        // service with startForegroundService on every launch.
-        startForeground(NOTIFICATION_ID, notification(weatherLine == null ? "" : weatherLine));
+        WeatherDisplay display = currentWeather();
+        showForeground(display.line, display.code, display.isDay);
         startPolling();
         return START_STICKY;
     }
 
+    /** Promote with the foreground type declared in the manifest. */
+    private void ensureForeground(Notification notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+        } else {
+            startForeground(NOTIFICATION_ID, notification);
+        }
+        foregroundStarted = true;
+    }
+
+    /** Post the first persistent notification and remember its signature. */
+    private void showForeground(String line, int code, boolean isDay) {
+        ensureForeground(notification(line, code, isDay));
+        renderedSignature = notificationSignature(line, code, isDay);
+    }
+
+    /**
+     * A service started with startForegroundService() must call
+     * startForeground() before it can legally stop. Stop can reach a
+     * freshly created instance (UI toggle while :watch is not running, or
+     * Stop tapped on a lingering notification after process death), so
+     * promote with the same typed dataSync call a normal start uses before
+     * the stop sequence removes the service.
+     */
+    private void promoteBeforeStopIfNeeded() {
+        if (foregroundStarted) {
+            return;
+        }
+        try {
+            WeatherDisplay display = currentWeather();
+            ensureForeground(notification(display.line, display.code, display.isDay));
+        } catch (Exception e) {
+            Log.w(TAG, "Storm Watch stop-path promotion failed", e);
+        }
+    }
+
     @Override
     public void onDestroy() {
+        destroyed = true;
         polling = false;
+        foregroundStarted = false;
         if (poller != null) {
             poller.shutdownNow();
             poller = null;
+        }
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null) {
+            // Make sure an in-flight poll cannot leave a ghost notification
+            // behind after the service is gone.
+            nm.cancel(NOTIFICATION_ID);
         }
         TextToSpeech engine = tts;
         tts = null;
@@ -224,6 +361,8 @@ public class StormWatchService extends Service {
                     CHANNEL, "Storm Watch", NotificationManager.IMPORTANCE_LOW);
             channel.setDescription("Keeps Stormscope watching for severe warnings in the background");
             channel.setShowBadge(false);
+            channel.setSound(null, null);
+            channel.enableVibration(false);
             nm.createNotificationChannel(channel);
         }
         if (nm.getNotificationChannel(ALERT_CHANNEL) == null) {
@@ -240,9 +379,11 @@ public class StormWatchService extends Service {
         }
     }
 
-    private Notification notification(String line) {
+    private Notification notification(String line, int code, boolean isDay) {
         // Tapping the persistent notification opens the NWS forecast page.
         Intent open = new Intent(this, MainActivity.class)
+                .setAction("com.stormscope.app.OPEN_FORECAST")
+                .setData(Uri.parse("stormscope://storm-watch/forecast"))
                 .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 .putExtra(MainActivity.EXTRA_AI_BRIEF, true);
         PendingIntent content = PendingIntent.getActivity(
@@ -253,13 +394,13 @@ public class StormWatchService extends Service {
         // substantially larger than the platform default. The ViewFlipper
         // alternates two frames of the current-conditions glyph.
         RemoteViews views = new RemoteViews(getPackageName(), R.layout.notification_storm_watch);
-        if (!lastIsDay && (lastWeatherCode == 0 || lastWeatherCode == 1 || lastWeatherCode == 2)) {
+        if (!isDay && (code == 0 || code == 1 || code == 2)) {
             // The night glyph is the real lunar phase, not a generic crescent.
-            Bitmap moon = moonPhaseBitmap(192);
+            Bitmap moon = moonBitmap();
             views.setImageViewBitmap(R.id.storm_watch_icon_a, moon);
             views.setImageViewBitmap(R.id.storm_watch_icon_b, moon);
         } else {
-            int[] frames = weatherFrames(lastWeatherCode, lastIsDay);
+            int[] frames = weatherFrames(code, isDay);
             views.setImageViewResource(R.id.storm_watch_icon_a, frames[0]);
             views.setImageViewResource(R.id.storm_watch_icon_b, frames[1]);
         }
@@ -268,20 +409,44 @@ public class StormWatchService extends Service {
                 R.id.storm_watch_body,
                 line == null || line.trim().isEmpty() ? View.GONE : View.VISIBLE);
 
-        // No Stop action: the watcher is turned off from Settings -> Voice
-        // alerts ("Storm Watch in the background"), and an ongoing
-        // foreground-service notification is not dismissible anyway.
-        return new Notification.Builder(this, CHANNEL)
-                .setSmallIcon(android.R.drawable.stat_notify_sync)
-                .setContentTitle(" ")
+        // Android 14+ lets the user dismiss even an ongoing foreground-service
+        // notification, so give the shade a real off switch instead of relying
+        // on the old assumption that it cannot be dismissed. Dismissing the
+        // notification reposts it; only the Stop action disables the watcher.
+        Intent stop = new Intent(this, StormWatchService.class)
+                .setAction(ACTION_STOP)
+                .setData(Uri.parse("stormscope://storm-watch/stop"));
+        PendingIntent stopIntent = PendingIntent.getForegroundService(
+                this, 1, stop,
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        Intent repost = new Intent(this, StormWatchService.class)
+                .setAction(ACTION_REPOST)
+                .setData(Uri.parse("stormscope://storm-watch/repost"));
+        PendingIntent repostIntent = PendingIntent.getService(
+                this, REPOST_REQUEST_CODE, repost,
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+
+        Notification.Builder builder = new Notification.Builder(this, CHANNEL)
+                .setSmallIcon(R.drawable.ic_stat_stormscope)
+                .setContentTitle("Storm Watch")
                 .setContentText(line == null ? "" : line)
                 .setStyle(new Notification.DecoratedCustomViewStyle())
                 .setCustomContentView(views)
                 .setCustomBigContentView(views)
                 .setContentIntent(content)
+                .setDeleteIntent(repostIntent)
+                .setCategory(Notification.CATEGORY_SERVICE)
+                .setShowWhen(false)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
-                .build();
+                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // A watcher started from BOOT_COMPLETED is background-started; show
+            // its notification immediately instead of allowing the ~10 s defer.
+            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
+        }
+        return builder.build();
     }
 
     /** True when an active NWS alert text contains any of the given words. */
@@ -307,6 +472,20 @@ public class StormWatchService extends Service {
         double jd = System.currentTimeMillis() / 1000.0 / 86_400.0 + 2_440_587.5;
         double phase = ((jd - 2_451_550.097_66) / 29.530_588_853) % 1.0;
         return phase < 0.0 ? phase + 1.0 : phase;
+    }
+
+    private static int moonBucket() {
+        return ((int) (moonPhase() * 16.0)) % 16;
+    }
+
+    /** Reuse the moon bitmap until the phase bucket changes. */
+    private synchronized Bitmap moonBitmap() {
+        int bucket = moonBucket();
+        if (cachedMoonBitmap == null || bucket != cachedMoonBucket) {
+            cachedMoonBitmap = moonPhaseBitmap(192);
+            cachedMoonBucket = bucket;
+        }
+        return cachedMoonBitmap;
     }
 
     /** Draw the lunar phase into a notification bitmap. */
@@ -391,11 +570,100 @@ public class StormWatchService extends Service {
     }
 
     /** Refresh the persistent notification's line (current weather…). */
-    private void updateNotification(String line) {
+    private void updateNotification(String line, int code, boolean isDay, boolean force) {
+        if (destroyed) {
+            return;
+        }
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm == null) {
+            return;
+        }
+        String signature = notificationSignature(line, code, isDay);
+        if (!force && signature.equals(renderedSignature) && isNotificationActive(nm)) {
+            return;
+        }
+        nm.notify(NOTIFICATION_ID, notification(line, code, isDay));
+        renderedSignature = signature;
+    }
+
+    /** True while this app still has the persistent notification posted. */
+    private boolean isNotificationActive(NotificationManager nm) {
+        try {
+            StatusBarNotification[] active = nm.getActiveNotifications();
+            if (active != null) {
+                for (StatusBarNotification notification : active) {
+                    if (notification.getId() == NOTIFICATION_ID) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "active notification query failed: " + e);
+        }
+        return false;
+    }
+
+    private void cancelPersistentNotification() {
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null) {
-            nm.notify(NOTIFICATION_ID, notification(line));
+            nm.cancel(NOTIFICATION_ID);
         }
+    }
+
+    /** The explicit Stop action clears every alert notification this watcher posted. */
+    private void cancelAlertNotifications() {
+        cancelAlerts(null);
+    }
+
+    /** Successful poll: drop alerts the NWS feed no longer reports. */
+    private void cancelStaleAlerts(Set<String> liveIds) {
+        cancelAlerts(liveIds);
+    }
+
+    private void cancelAlerts(Set<String> liveIds) {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm == null) {
+            return;
+        }
+        try {
+            StatusBarNotification[] active = nm.getActiveNotifications();
+            if (active == null) {
+                return;
+            }
+            for (StatusBarNotification notification : active) {
+                String tag = notification.getTag();
+                if (tag == null || !tag.startsWith(ALERT_TAG_PREFIX)) {
+                    continue;
+                }
+                String id = tag.substring(ALERT_TAG_PREFIX.length());
+                if (liveIds == null || !liveIds.contains(id)) {
+                    nm.cancel(tag, notification.getId());
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "alert notification cleanup failed: " + e);
+        }
+    }
+
+    /** Current display state, neutral once the last good weather line is stale. */
+    private WeatherDisplay currentWeather() {
+        long now = System.currentTimeMillis();
+        if (weatherLine != null && weatherLineAtMs > 0
+                && now - weatherLineAtMs <= WEATHER_LINE_STALE_MS) {
+            return new WeatherDisplay(weatherLine, lastWeatherCode, lastIsDay);
+        }
+        return new WeatherDisplay("Current weather unavailable", -1, true);
+    }
+
+    private static String notificationSignature(String line, int code, boolean isDay) {
+        return (line == null ? "" : line) + "|" + code + "|" + isDay + "|" + iconKey(code, isDay);
+    }
+
+    private static String iconKey(int code, boolean isDay) {
+        if (!isDay && (code == 0 || code == 1 || code == 2)) {
+            return "moon:" + moonBucket();
+        }
+        return code + ":" + isDay;
     }
 
     /**
@@ -403,12 +671,17 @@ public class StormWatchService extends Service {
      * area/expiry as the collapsed line and the full spoken announcement as
      * the expanded text. Tapping opens Stormscope.
      */
-    private void postAlert(Alert a) {
+    private boolean postAlert(Alert a) {
+        if (destroyed) {
+            return false;
+        }
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm == null) {
-            return;
+            return false;
         }
         Intent open = new Intent(this, MainActivity.class)
+                .setAction("com.stormscope.app.OPEN_ALERT")
+                .setData(Uri.parse("stormscope://alert/" + Uri.encode(a.id)))
                 .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 .putExtra(MainActivity.EXTRA_ALERT_ID, a.id);
         PendingIntent content = PendingIntent.getActivity(
@@ -423,19 +696,22 @@ public class StormWatchService extends Service {
             collapsed = collapsed + " \u00b7 expires " + expiry;
         }
         Notification notification = new Notification.Builder(this, ALERT_CHANNEL)
-                .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                .setSmallIcon(R.drawable.ic_stat_alert)
                 .setContentTitle(a.event)
                 .setContentText(collapsed)
                 .setStyle(new Notification.BigTextStyle().bigText(announcement(a)))
                 .setContentIntent(content)
                 .setAutoCancel(true)
                 .setCategory(Notification.CATEGORY_ALARM)
+                .setOnlyAlertOnce(true)
                 .build();
         try {
-            nm.notify(a.id.hashCode(), notification);
+            nm.notify(ALERT_TAG_PREFIX + a.id, ALERT_NOTIFICATION_ID, notification);
             Log.i(TAG, "Storm Watch posted alert notification: " + a.event);
+            return true;
         } catch (Exception e) {
             Log.w(TAG, "alert notification failed: " + e);
+            return false;
         }
     }
 
@@ -511,7 +787,18 @@ public class StormWatchService extends Service {
     // Poll + filter
 
     private void poll() {
+        if (destroyed) {
+            return;
+        }
         if (!prefs.getBoolean("storm_watch_enabled", false)) {
+            stopSelf();
+            return;
+        }
+        if (!notificationsEnabled(this)) {
+            // The notification is the only UI and the delivery path for every
+            // alert. Running without it would silently drop warnings, so stop
+            // rather than pretend the watcher is alive.
+            Log.w(TAG, "Notifications disabled; stopping Storm Watch instead of running silently");
             stopSelf();
             return;
         }
@@ -520,14 +807,6 @@ public class StormWatchService extends Service {
         StormWatchState.Snapshot state = StormWatchState.read(this);
         double lat = state.lat;
         double lon = state.lon;
-        if (Double.isNaN(lat) || Double.isNaN(lon)) {
-            // Upgrade fallback for a service that previously used the UI's
-            // SharedPreferences. The state file is seeded on the next launch.
-            lat = Double.longBitsToDouble(
-                    prefs.getLong("last_lat_bits", Double.doubleToRawLongBits(Double.NaN)));
-            lon = Double.longBitsToDouble(
-                    prefs.getLong("last_lon_bits", Double.doubleToRawLongBits(Double.NaN)));
-        }
         long foregroundAge = SystemClock.elapsedRealtime() - state.writtenAtMs;
         boolean appForeground = state.foreground
                 && foregroundAge >= 0
@@ -544,7 +823,7 @@ public class StormWatchService extends Service {
         }
         if (Double.isNaN(lat) || Double.isNaN(lon)) {
             Log.i(TAG, "Storm Watch waiting for a GPS fix");
-            updateNotification("Waiting for a GPS fix");
+            updateNotification("Waiting for a GPS fix", -1, true, false);
             return;
         }
         VoicePrefs voice = readVoicePrefs();
@@ -564,9 +843,10 @@ public class StormWatchService extends Service {
         String weather = weatherSummary(lat, lon, thunderNearby, wetNearby);
         if (weather != null) {
             weatherLine = weather;
+            weatherLineAtMs = System.currentTimeMillis();
         }
-        String line = weatherLine != null ? weatherLine : "Current weather unavailable";
-        updateNotification(line);
+        WeatherDisplay display = currentWeather();
+        updateNotification(display.line, display.code, display.isDay, false);
         if (features == null) {
             return;
         }
@@ -575,7 +855,8 @@ public class StormWatchService extends Service {
         Set<String> seen = new HashSet<>(
                 prefs.getStringSet("storm_watch_seen", Collections.emptySet()));
         boolean baseline = prefs.getBoolean("storm_watch_baseline", false);
-        Set<String> current = new HashSet<>();
+        Set<String> observed = new HashSet<>();
+        Set<String> observedIds = new HashSet<>();
         List<Alert> fresh = new ArrayList<>();
 
         for (int i = 0; i < features.length(); i++) {
@@ -597,7 +878,8 @@ public class StormWatchService extends Service {
             }
             String expires = optStr(props, "expires", "");
             String signature = id + "|" + event + "|" + expires;
-            current.add(signature);
+            observed.add(signature);
+            observedIds.add(id);
             if (!voice.categoryEnabled(event)) {
                 continue;
             }
@@ -606,6 +888,7 @@ public class StormWatchService extends Service {
             }
             if (!seen.contains(signature)) {
                 fresh.add(new Alert(
+                        signature,
                         id,
                         event,
                         optStr(props, "areaDesc", ""),
@@ -614,23 +897,47 @@ public class StormWatchService extends Service {
             }
         }
 
-        prefs.edit()
-                .putStringSet("storm_watch_seen", current)
-                .putBoolean("storm_watch_baseline", true)
-                .apply();
-        if (!baseline || fresh.isEmpty()) {
+        if (!baseline) {
+            // The first successful poll establishes the baseline: remember
+            // what is already active without alerting on it.
+            prefs.edit()
+                    .putStringSet("storm_watch_seen", observed)
+                    .putBoolean("storm_watch_baseline", true)
+                    .apply();
+            cancelStaleAlerts(observedIds);
+            return;
+        }
+        if (fresh.isEmpty()) {
+            prefs.edit().putStringSet("storm_watch_seen", observed).apply();
+            cancelStaleAlerts(observedIds);
             return;
         }
         // Text notifications first: every new alert near you pops up whether
         // or not the app is open and whether or not speech is enabled (the
-        // master switch only mutes the voice).
+        // master switch only mutes the voice). Only mark an alert seen after
+        // it was actually handed to the notification manager: notify() does
+        // not throw when notifications are blocked, and anything over the cap
+        // or dropped by a failure must be retried on the next poll.
+        fresh.sort(Comparator.comparingInt(alert -> -rank(alert.event)));
+        Set<String> delivered = new HashSet<>();
         int posted = 0;
         for (Alert a : fresh) {
-            if (posted++ >= MAX_ALERT_NOTIFS) {
+            if (posted >= MAX_ALERT_NOTIFS) {
                 break;
             }
-            postAlert(a);
+            if (postAlert(a)) {
+                delivered.add(a.signature);
+                posted++;
+            }
         }
+        Set<String> keep = new HashSet<>(observed);
+        for (Alert a : fresh) {
+            if (!delivered.contains(a.signature)) {
+                keep.remove(a.signature);
+            }
+        }
+        prefs.edit().putStringSet("storm_watch_seen", keep).apply();
+        cancelStaleAlerts(observedIds);
         if (appForeground) {
             // The app came back while this poll was in flight; its own TTS
             // owns foreground announcements.
@@ -640,13 +947,19 @@ public class StormWatchService extends Service {
             return;
         }
 
-        fresh.sort(Comparator.comparingInt(alert -> -rank(alert.event)));
-        int spoken = Math.min(MAX_SPOKEN, fresh.size());
-        for (int i = 0; i < spoken; i++) {
-            speak(announcement(fresh.get(i)));
+        List<Alert> speakable = new ArrayList<>();
+        for (Alert a : fresh) {
+            if (delivered.contains(a.signature)) {
+                speakable.add(a);
+            }
         }
-        if (fresh.size() > MAX_SPOKEN) {
-            speak("And " + (fresh.size() - MAX_SPOKEN) + " more new alerts near you.");
+        speakable.sort(Comparator.comparingInt(alert -> -rank(alert.event)));
+        int spoken = Math.min(MAX_SPOKEN, speakable.size());
+        for (int i = 0; i < spoken; i++) {
+            speak(announcement(speakable.get(i)));
+        }
+        if (speakable.size() > MAX_SPOKEN) {
+            speak("And " + (speakable.size() - MAX_SPOKEN) + " more new alerts near you.");
         }
     }
 
@@ -699,6 +1012,7 @@ public class StormWatchService extends Service {
             nwsTemperatureC = Double.NaN;
             nwsWindKmh = Double.NaN;
             nwsWindDirectionDeg = Double.NaN;
+            nwsMeasuredAt = 0L;
         }
         if (nwsCondition != null && now - nwsConditionAt < 5 * 60_000L) {
             return nwsCondition;
@@ -711,16 +1025,16 @@ public class StormWatchService extends Service {
                 JSONObject props = points.optJSONObject("properties");
                 String stations = optStr(props, "observationStations", "");
                 if (stations.isEmpty()) {
-                    return nwsCondition;
+                    return cachedObservation(now);
                 }
                 JSONArray features = new JSONObject(getJson(stations)).optJSONArray("features");
                 if (features == null || features.length() == 0) {
-                    return nwsCondition;
+                    return cachedObservation(now);
                 }
                 JSONObject first = features.optJSONObject(0);
                 String id = optStr(first, "id", "");
                 if (id.isEmpty()) {
-                    return nwsCondition;
+                    return cachedObservation(now);
                 }
                 if (!id.equals(nwsStationUrl)) {
                     // A moved GPS fix selected another station; never carry
@@ -740,6 +1054,7 @@ public class StormWatchService extends Service {
                 nwsTemperatureC = observationValue(props, "temperature");
                 nwsWindKmh = observationValue(props, "windSpeed");
                 nwsWindDirectionDeg = observationValue(props, "windDirection");
+                nwsMeasuredAt = now;
                 String icon = optStr(props, "icon", "");
                 if (!icon.isEmpty()) {
                     nwsIsDay = !icon.contains("/night/");
@@ -754,7 +1069,17 @@ public class StormWatchService extends Service {
         } catch (Exception e) {
             Log.w(TAG, "NWS observation fetch failed: " + e);
         }
-        return nwsCondition;
+        return cachedObservation(now);
+    }
+
+    /**
+     * Cached observation text, or null once it is too old to present as
+     * current. Returning the last text forever made a failed refresh look like
+     * live weather and suppressed the Open-Meteo fallback.
+     */
+    private String cachedObservation(long now) {
+        return (nwsCondition != null && nwsConditionAt > 0
+                && now - nwsConditionAt < OBSERVATION_FRESH_MS) ? nwsCondition : null;
     }
 
     /** One NWS observation measurement (`{value, unitCode}`), or NaN. */
@@ -833,8 +1158,12 @@ public class StormWatchService extends Service {
             Log.d(TAG, "weather from forecast panel: " + observed);
         } else {
             observed = nwsObservation(lat, lon);
+            long now = System.currentTimeMillis();
             boolean haveObservation = observed != null && !observed.trim().isEmpty();
-            boolean haveStationReading = haveObservation
+            boolean stationFresh = haveObservation
+                    && nwsMeasuredAt > 0
+                    && now - nwsMeasuredAt < OBSERVATION_FRESH_MS;
+            boolean haveStationReading = stationFresh
                     && (!Double.isNaN(nwsTemperatureC) || !Double.isNaN(nwsWindKmh));
 
             // Open-Meteo is only a fallback when the station has no reading
@@ -866,14 +1195,15 @@ public class StormWatchService extends Service {
             showers = current == null ? 0.0 : current.optDouble("showers", 0.0);
 
             // Prefer the NWS station measurements, exactly like the forecast,
-            // so the notification and the in-app panel cannot disagree.
-            if (!Double.isNaN(nwsTemperatureC)) {
+            // so the notification and the in-app panel cannot disagree. Only
+            // a fresh observation may override the fallback.
+            if (stationFresh && !Double.isNaN(nwsTemperatureC)) {
                 temp = nwsTemperatureC * 9.0 / 5.0 + 32.0;
             }
-            if (!Double.isNaN(nwsWindKmh)) {
+            if (stationFresh && !Double.isNaN(nwsWindKmh)) {
                 wind = nwsWindKmh * 0.621371;
             }
-            if (!Double.isNaN(nwsWindDirectionDeg)) {
+            if (stationFresh && !Double.isNaN(nwsWindDirectionDeg)) {
                 dir = nwsWindDirectionDeg;
             }
             isDay = current == null
@@ -912,8 +1242,6 @@ public class StormWatchService extends Service {
                 code = 61;
             }
         }
-        lastWeatherCode = code;
-        lastIsDay = isDay;
         StringBuilder line = new StringBuilder();
         if (!Double.isNaN(temp)) {
             line.append(String.format(Locale.US, "%.0f°F", temp));
@@ -933,7 +1261,12 @@ public class StormWatchService extends Service {
             line.append("Wind ").append(compass16(dir))
                     .append(String.format(Locale.US, " %.0f mph", wind));
         }
-        return line.length() == 0 ? null : line.toString();
+        if (line.length() == 0) {
+            return null;
+        }
+        lastWeatherCode = code;
+        lastIsDay = isDay;
+        return line.toString();
     }
 
     private static String weatherWord(int code) {
@@ -1158,14 +1491,28 @@ public class StormWatchService extends Service {
         return best <= RADIUS_KM;
     }
 
+    private static final class WeatherDisplay {
+        final String line;
+        final int code;
+        final boolean isDay;
+
+        WeatherDisplay(String line, int code, boolean isDay) {
+            this.line = line;
+            this.code = code;
+            this.isDay = isDay;
+        }
+    }
+
     private static final class Alert {
+        final String signature;
         final String id;
         final String event;
         final String area;
         final String expires;
         final String instruction;
 
-        Alert(String id, String event, String area, String expires, String instruction) {
+        Alert(String signature, String id, String event, String area, String expires, String instruction) {
+            this.signature = signature;
             this.id = id;
             this.event = event;
             this.area = area;

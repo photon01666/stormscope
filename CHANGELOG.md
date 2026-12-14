@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.10.0 — 2026-12-14
+
+_Android-only release. Linux and Windows builds remain at v1.9.8._
+
+**Storm Watch notifications**
+- Fixed the stop path so a Stop request delivered to a freshly created `:watch` service promotes before teardown, avoiding `ForegroundServiceDidNotStartInTimeException`/`RemoteServiceException`.
+- Reduced persistent-notification churn with signature dedup and active-notification checks, added branded status icons, public lock-screen visibility, and explicit silencing of the low-importance watcher channel.
+- Tagged alert notifications with unique action/data URIs so warnings cannot replace the persistent notification or alias another alert's tap target; expired warnings are cancelled after successful polls and severe alerts are ordered before the notification cap.
+- Added the notification-permission denial Toast and stale-weather fallback to “Current weather unavailable.”
+
 ## v1.9.9 — 2026-12-13
 
 _Android-only release. Linux and Windows builds remain at v1.9.8._

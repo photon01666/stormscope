@@ -45,8 +45,8 @@ android {
         applicationId = "com.stormscope.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 57
-        versionName = "1.9.9"
+        versionCode = 58
+        versionName = "1.10.0"
         ndk {
             // The Pixel 9a is arm64; add other ABIs here if needed.
             abiFilters += listOf("arm64-v8a")

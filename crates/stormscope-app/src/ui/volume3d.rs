@@ -563,7 +563,7 @@ pub fn show_pane(ui: &mut egui::Ui, app: &mut StormApp, rect: Rect) {
             .map(|w| (w, false))
             .chain(archive_warnings.iter().copied().map(|w| (w, true)))
         {
-            if !app.state.show_watches && super::alerts::is_watch(w) {
+            if !app.state.show_watches && radar_core::warnings::is_watch_layer_event(&w.event) {
                 continue;
             }
             if !seen.insert(w.id.as_str()) {
@@ -634,10 +634,10 @@ pub fn show_pane(ui: &mut egui::Ui, app: &mut StormApp, rect: Rect) {
             }
             // The 3D pane's own wash strength (0 = outlines only), read
             // through the same helper the map uses so a percentage means the
-            // same thing in both views. Watches keep the map layer's 80%
-            // transparency. Walls wash a little lighter than the ground fill:
-            // there are a lot more of them per warning.
-            let wash = if poly.event.contains("Watch") {
+            // same thing in both views. Watches and advisories share the
+            // watch/advisory fill (5% by default). Walls wash a little lighter
+            // than the ground fill: there are a lot more of them per warning.
+            let wash = if radar_core::warnings::is_watch_layer_event(&poly.event) {
                 super::map::watch_fill_alpha(intensity, app.state.watch_fill)
             } else {
                 super::map::warning_fill_alpha(intensity, app.state.view3d_alerts_fill)

@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.0.1 — 2026-12-21
+
+_All platforms: Linux, Windows and Android._
+
+**Watch and advisory layer controls**
+- Moved NWS advisories, including Winter Weather Advisories, onto the shared watch layer so they have a visibility switch and an opacity slider. Map controls → Display → Alerts now has **Show watches & advisories** and **Watch/advisory fill**, defaulting to 5% (0% leaves outlines only).
+- The Alerts browser tab now lists watches and advisories together, clicking one enables the layer, and the 3D pane uses the same switch and fill.
+- Kept the WPC Winter Storm Severity Index (WSSI) off by default when winter mode engages; enabling it remains an explicit checkbox choice.
+- Tripled Android pinch-to-zoom responsiveness (per-frame gain 0.16 → 0.45, with a wider per-frame clamp).
+
 ## v2.0.0 — 2026-12-14
 
 _Android release. Linux and Windows artifacts remain at v1.9.8._

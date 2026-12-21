@@ -2168,7 +2168,7 @@ fn map_controls_wpc(ui: &mut egui::Ui, app: &mut StormApp, sliders: &mut Vec<(u8
     }
     ui.label(
         egui::RichText::new(
-            "Snowfall-rate radar · low dBZ floor · 0 °C level · WPC winter outlook and amounts.",
+            "Snowfall-rate radar · low dBZ floor · 0 °C level · WPC snow amounts (WSSI off by default).",
         )
         .weak()
         .small(),
@@ -2538,22 +2538,25 @@ fn map_controls_alerts(ui: &mut egui::Ui, app: &mut StormApp, sliders: &mut Vec<
     ui.add_space(4.0);
     ui.separator();
     ui.label(egui::RichText::new("Alerts").strong());
-    ui.checkbox(&mut app.state.show_watches, "Show watches")
+    ui.checkbox(&mut app.state.show_watches, "Show watches & advisories")
         .on_hover_text(
-            "NWS watch boxes (tornado, severe thunderstorm, flood, winter…). \
-             The watch-fill slider below sets how strongly they are shaded; \
-             the default is 5% so the radar and basemap stay readable.",
+            "NWS watch and advisory boxes (tornado, severe thunderstorm, \
+             flood, winter storm, winter weather, wind, heat…). Both are \
+             zone-based, broad-area boxes on this shared layer. The fill \
+             slider below sets how strongly they are shaded; the default is \
+             5% so the radar and basemap stay readable.",
         );
     let watch = ui.add(
         egui::Slider::new(&mut app.state.watch_fill, 0.0..=1.0)
-            .text("Watch fill")
+            .text("Watch/advisory fill")
             .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
     );
     sliders.push((20, watch.rect));
     watch.on_hover_text(
-        "Watch box fill opacity. The default is 5% (95% transparent); \
-         0% leaves only the outline. The pointer still clears the fill \
-         locally so the radar is readable there.",
+        "Watch and advisory box fill opacity, including Winter Weather \
+         Advisories. The default is 5% (95% transparent); 0% leaves only \
+         the outline. The pointer still clears the fill locally so the radar \
+         is readable there.",
     );
     let mcd = ui.add(
         egui::Slider::new(&mut app.state.mcd_fill, 0.0..=1.0)
@@ -3920,7 +3923,13 @@ fn controls_body(ui: &mut egui::Ui, app: &mut StormApp) {
                      enable."
                 .to_string(),
         });
-    ui.checkbox(&mut app.state.show_alerts, "Show warnings");
+    ui.checkbox(&mut app.state.show_alerts, "Show warnings")
+        .on_hover_text(
+            "NWS storm-based warning polygons (tornado, severe thunderstorm, \
+             flash flood, winter storm warnings). Watches and advisories, \
+             including Winter Weather Advisories, share their own switch and \
+             fill in Map controls → Alerts.",
+        );
     ui.checkbox(&mut app.state.show_tracks, "Show storm tracks");
     ui.checkbox(&mut app.state.show_county_borders, "County borders")
         .on_hover_text(
@@ -4952,10 +4961,12 @@ pub(super) fn warning_fill_slider(ui: &mut egui::Ui, app: &mut StormApp) -> egui
         );
         rect = response.rect;
         response.on_hover_text(
-            "Warning polygons are filled at rest and clear to the outline while \
-             the pointer is on them, so the radar is visible where you inspect \
-             it. This scales the resting fill (0% = outlines only, 100% = 95%). \
-             Scroll over the slider to adjust it.",
+            "Warning polygons (storm-based warnings only) are filled at rest \
+             and clear to the outline while the pointer is on them, so the \
+             radar is visible where you inspect it. This scales the resting \
+             fill (0% = outlines only, 100% = 95%). Watches and advisories \
+             use the Watch/advisory fill slider above. Scroll over the slider \
+             to adjust it.",
         );
     });
     rect

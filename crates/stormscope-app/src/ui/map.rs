@@ -554,12 +554,13 @@ pub fn map(ui: &mut egui::Ui, app: &mut StormApp) -> egui::Response {
             let mut z = app.state.view.zoom;
             // Android has no wheel: two-finger gestures can also surface a
             // scroll delta, which must not sneak extra zoom in alongside the
-            // pinch. Dampen the pinch hard (touch deltas are much larger than
-            // a trackpad's) and cap the per-frame step.
+            // pinch. Dampen the raw pinch (touch deltas are much larger than
+            // a trackpad's) and cap the per-frame step. 0.45 is about triple
+            // the old 0.16 gain, which felt sluggish on phones.
             #[cfg(target_os = "android")]
             let wheel = 0.0;
             #[cfg(target_os = "android")]
-            let pinch = (1.0 + (pinch - 1.0) * 0.16).clamp(0.90, 1.10);
+            let pinch = (1.0 + (pinch - 1.0) * 0.45).clamp(0.85, 1.15);
             let zd = pinch as f64;
             if zd > 0.0 && (zd - 1.0).abs() > 1e-6 {
                 z += zd.log2();
@@ -4829,7 +4830,7 @@ fn draw_warnings(painter: &egui::Painter, origin: egui::Pos2, view: &MapView, ap
         }
         let Some(rings) = &w.polygon else { continue };
         let color = super::alerts::warning_color(w);
-        let watch = super::alerts::is_watch(w);
+        let watch = super::alerts::is_watch_layer(w);
 
         // Glow strength: 1.0 while the row is hovered in the alerts browser,
         // 0.8 for the warning the map pointer is on (a touch gentler —
@@ -4877,7 +4878,8 @@ fn draw_warnings(painter: &egui::Painter, origin: egui::Pos2, view: &MapView, ap
             .collect();
         // Filled at rest; the wash clears while the pointer is on it so the
         // radar is visible where the user is looking. The sliders scale the
-        // resting fill for both warnings and watches (watch default 5%).
+        // resting fill for both warnings and the watch/advisory layer (watch
+        // and advisory default 5%).
         let fill = if watch {
             watch_fill_alpha(intensity, app.state.watch_fill)
         } else {

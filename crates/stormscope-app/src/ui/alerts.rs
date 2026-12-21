@@ -140,15 +140,25 @@ fn alert_group_header(ui: &mut egui::Ui, event: &str, count: usize, scale: f32) 
 /// NWS watch products (`Tornado Watch`, `Severe Thunderstorm Watch`,
 /// `Flood Watch`, …). Watches are broad-area, longer-fused boxes; they are a
 /// separate map layer from warnings and have their own display switch.
+#[cfg(test)]
 pub(super) fn is_watch(w: &Warning) -> bool {
-    w.event.contains("Watch")
+    w.is_watch()
 }
 
-/// Whether this alert belongs on the map right now. Warnings (and every
-/// non-watch product) follow the existing alerts switch; watches follow their
-/// own switch, which starts off.
+/// Whether this alert belongs on the shared watch/advisory layer: NWS
+/// watches and advisories. Both are zone-based broad areas rather than
+/// storm-based warnings, so they share one switch and one fill slider.
+/// Winter Weather Advisories live here with the watches.
+pub(super) fn is_watch_layer(w: &Warning) -> bool {
+    w.is_watch_layer()
+}
+
+/// Whether this alert belongs on the map right now. Warnings (the
+/// storm-based polygon products) follow the alerts switch; watches and
+/// advisories follow the watch/advisory switch, which starts on with a 5%
+/// wash.
 pub(super) fn visible_on_map(state: &crate::state::AppState, w: &Warning) -> bool {
-    if is_watch(w) {
+    if is_watch_layer(w) {
         state.show_watches
     } else {
         state.show_alerts
@@ -574,9 +584,10 @@ pub fn alerts_popup(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) {
         .copied()
         .filter(|w| !w.zone_only && w.polygon.is_some())
         .collect();
-    // Watches are a separate layer/tab; include zone-based watches too (they
-    // may be shaded from NWS zone geometry, or remain text-only).
-    let all_watch_poly: Vec<&Warning> = all.iter().filter(|w| is_watch(w)).collect();
+    // Watches and advisories are a separate layer/tab; include zone-based
+    // ones too (they may be shaded from NWS zone geometry, or remain
+    // text-only).
+    let all_watch_poly: Vec<&Warning> = all.iter().filter(|w| is_watch_layer(w)).collect();
     let all_zones: Vec<&Warning> = all.iter().filter(|w| w.zone_only).collect();
 
     // Archive tab (historical warnings). Rendered from split borrows, so the
@@ -678,12 +689,12 @@ pub fn alerts_popup(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) {
                 ui.selectable_value(
                     tab,
                     AlertsTab::Watches,
-                    format!("Watches ({})", all_watch_poly.len()),
+                    format!("Watches & advisories ({})", all_watch_poly.len()),
                 )
                 .on_hover_text(
-                    "Active NWS watch boxes nationwide. Watches are a separate \
-                     layer on the map and start hidden; click one here to turn \
-                     the watch layer on and center it.",
+                    "Active NWS watch and advisory boxes nationwide. They share \
+                     the watch/advisory layer on the map; click one here to turn \
+                     that layer on and center it.",
                 );
                 ui.selectable_value(
                     tab,
@@ -806,7 +817,7 @@ pub fn alerts_popup(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) {
                     egui::RichText::new(if station_poly.is_empty() && *tab == AlertsTab::Station {
                         "No polygon alerts near this site."
                     } else if all_watch_poly.is_empty() && *tab == AlertsTab::Watches {
-                        "No active watches right now."
+                        "No active watches or advisories right now."
                     } else if all_zones.is_empty() && *tab == AlertsTab::Zones {
                         "No zone-only alerts right now."
                     } else {
@@ -913,16 +924,17 @@ pub fn alerts_popup(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) {
     }
     app.state.alerts_hover = hover;
     if let Some(id) = clicked {
-        // Clicking a watch is an explicit request to see it: the layer starts
-        // hidden, but a watch row should not center on an invisible polygon.
-        let is_watch_click = app
+        // Clicking a watch or advisory is an explicit request to see it: the
+        // layer has its own switch, and a watch row should not center on an
+        // invisible polygon.
+        let is_watch_layer_click = app
             .state
             .alerts
             .iter()
             .chain(app.state.all_alerts.iter())
             .find(|w| w.id == id)
-            .is_some_and(is_watch);
-        if is_watch_click {
+            .is_some_and(is_watch_layer);
+        if is_watch_layer_click {
             app.state.show_watches = true;
         }
         // Focus + timestamp: the map flashes this polygon briefly and keeps a
@@ -2115,7 +2127,7 @@ mod tests {
         assert!(significant_near(&alerts[3..], site.0, site.1, 100.0).is_none());
     }
 
-    /// Watches are their own layer, not warnings.
+    /// Watches and advisories share their own layer, separate from warnings.
     #[test]
     fn watches_are_classified_separately() {
         assert!(is_watch(&warn("tw", "Tornado Watch", 35.0, -97.0, true)));
@@ -2128,6 +2140,48 @@ mod tests {
         )));
         assert!(!is_watch(&warn("tw", "Tornado Warning", 35.0, -97.0, true)));
         assert!(!is_watch(&warn("adv", "Wind Advisory", 35.0, -97.0, true)));
+
+        // Advisories join the watch layer (so they get its switch and its
+        // 5% default fill), while warnings stay on the warning layer.
+        let wwa = warn("wwa", "Winter Weather Advisory", 35.0, -97.0, true);
+        let wind = warn("wind", "Wind Advisory", 35.0, -97.0, true);
+        let warning = warn("tor", "Tornado Warning", 35.0, -97.0, true);
+        assert!(is_watch_layer(&wwa));
+        assert!(is_watch_layer(&wind));
+        assert!(is_watch_layer(&warn(
+            "tw",
+            "Tornado Watch",
+            35.0,
+            -97.0,
+            true
+        )));
+        assert!(!is_watch_layer(&warning));
+        assert!(!is_watch_layer(&warn(
+            "sps",
+            "Special Weather Statement",
+            35.0,
+            -97.0,
+            true
+        )));
+
+        let mut state = crate::state::AppState::default();
+        assert!(state.show_alerts && state.show_watches);
+        assert!(visible_on_map(&state, &wwa));
+        state.show_watches = false;
+        assert!(
+            !visible_on_map(&state, &wwa),
+            "watch switch hides advisories"
+        );
+        assert!(
+            visible_on_map(&state, &warning),
+            "warning switch is separate"
+        );
+        state.show_watches = true;
+        state.show_alerts = false;
+        assert!(visible_on_map(&state, &wwa));
+        assert!(!visible_on_map(&state, &warning));
+        // The shared watch/advisory fill starts at 5%.
+        assert!((state.watch_fill - 0.05).abs() < 1e-6);
     }
 
     /// Watches flash in the family color but dimmed, so they read as less

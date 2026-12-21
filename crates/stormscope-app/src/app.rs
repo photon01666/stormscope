@@ -1399,8 +1399,9 @@ impl StormApp {
     }
 
     /// One-tap winter weather preset. Snowfall-rate radar, the low reflectivity
-    /// floor snow lives in, the 0 °C level, winter 3D shells, WPC WSSI and
-    /// PWPF snow amounts — with the convective-only overlays switched off.
+    /// floor snow lives in, the 0 °C level, winter 3D shells and WPC PWPF
+    /// snow amounts — with the convective-only overlays switched off. WPC
+    /// WSSI stays off by default; enable it explicitly from its checkbox.
     /// True when the winter preset is applied and can be toggled back off.
     pub fn winter_mode_active(&self) -> bool {
         self.winter_snapshot.is_some()
@@ -1613,7 +1614,8 @@ impl StormApp {
         self.state.show_alerts = true;
         self.state.show_watches = true;
 
-        self.state.show_wpc = true;
+        // WPC WSSI is opt-in: the winter preset must not turn the outlook on.
+        self.state.show_wpc = false;
         self.state.wpc_all_components = false;
         self.state.wpc_component = radar_core::wssi::WssiComponent::Overall;
         self.state.wpc_period = radar_core::wssi::WssiPeriod::Days1to3;
@@ -1631,7 +1633,6 @@ impl StormApp {
         self.state.pwpf_tex = None;
 
         if !self.is_secondary {
-            self.load_wpc();
             self.load_pwpf();
         }
     }

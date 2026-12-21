@@ -3,6 +3,26 @@
 
 use chrono::{DateTime, Utc};
 
+/// NWS watch products (Tornado Watch, Severe Thunderstorm Watch, Flood
+/// Watch, Winter Storm Watch, …).
+pub fn is_watch_event(event: &str) -> bool {
+    event.contains("Watch")
+}
+
+/// NWS advisory products (Winter Weather Advisory, Wind Advisory, Heat
+/// Advisory, …).
+pub fn is_advisory_event(event: &str) -> bool {
+    event.contains("Advisory")
+}
+
+/// Products that share the broad watch/advisory map layer. Watches and
+/// advisories are both zone-based, longer-fused areas rather than
+/// storm-based warning polygons, so they get the same light wash, fill
+/// slider and visibility switch.
+pub fn is_watch_layer_event(event: &str) -> bool {
+    is_watch_event(event) || is_advisory_event(event)
+}
+
 /// One active NWS alert with an optional polygon geometry.
 #[derive(Clone, Debug)]
 pub struct Warning {
@@ -75,6 +95,17 @@ impl Warning {
     }
     pub fn is_flash_flood(&self) -> bool {
         self.event.contains("Flash Flood")
+    }
+    pub fn is_watch(&self) -> bool {
+        is_watch_event(&self.event)
+    }
+    pub fn is_advisory(&self) -> bool {
+        is_advisory_event(&self.event)
+    }
+    /// Whether this product belongs on the shared watch/advisory map layer
+    /// (`Show watches & advisories`, `Watch/advisory fill`).
+    pub fn is_watch_layer(&self) -> bool {
+        is_watch_layer_event(&self.event)
     }
 
     /// The short-fused, storm-based winter products (the ones the radar can

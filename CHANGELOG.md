@@ -10,13 +10,6 @@ _All platforms: Linux, Windows and Android._
 - Kept the WPC Winter Storm Severity Index (WSSI) off by default when winter mode engages; enabling it remains an explicit checkbox choice.
 - Tripled Android pinch-to-zoom responsiveness (per-frame gain 0.16 → 0.45, with a wider per-frame clamp).
 
-## v2.0.0 — 2026-12-14
-
-_Android release. Linux and Windows artifacts remain at v1.9.8._
-
-**Version bump**
-- Bumped the workspace and Android app to 2.0.0 (`versionCode` 59); no functional changes since v1.10.0.
-
 ## v1.10.0 — 2026-12-14
 
 _Android-only release. Linux and Windows builds remain at v1.9.8._

@@ -2,7 +2,7 @@
 
 ## v2.0.2 — 2026-12-22
 
-_Linux release (AppImage); source version bumped for all platforms._
+_All platforms: Linux, Windows and Android._
 
 **Alerts, map shading & performance**
 - **Zone alert shading:** bundled NWS public forecast, marine and fire zone geometry (`assets/zones.bin`, built by `scripts/build_nws_zones.py`) so winter storm warnings, winter weather advisories, watches and other zone-based products shade every affected county/zone on the map. Previously only county-zone URLs resolved, so forecast-zone alerts (including all winter storm warnings and advisories) were unshaded except the single zone containing the radar site.

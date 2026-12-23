@@ -1,5 +1,24 @@
 # Changelog
 
+## v2.0.2 — 2026-12-22
+
+_Linux release (AppImage); source version bumped for all platforms._
+
+**Alerts, map shading & performance**
+- **Zone alert shading:** bundled NWS public forecast, marine and fire zone geometry (`assets/zones.bin`, built by `scripts/build_nws_zones.py`) so winter storm warnings, winter weather advisories, watches and other zone-based products shade every affected county/zone on the map. Previously only county-zone URLs resolved, so forecast-zone alerts (including all winter storm warnings and advisories) were unshaded except the single zone containing the radar site.
+- **Advisories on the watch layer:** advisories are now merged nationwide with watches (not only `*Watch` products), and the station-radius sweep enriches zone geometry before the centroid filter so zone warnings near the site appear.
+- **Warning fill default:** warning polygons now default to **20%** fill (watch/advisory fill remains 5%).
+- **Marine alerts off the land map:** Small Craft Advisory, Gale/Storm Watch, etc. stay in the Alerts browser but are no longer drawn as offshore zone grids over the map.
+- **Stray white lines fixed:** map polygon outlines no longer use `egui::Shape::closed_line`, whose unclipped miter joins turned sharp/duplicate vertices into huge spikes across the map; closed outlines are drawn as seam-hidden open polylines with safe corner handling.
+- **Zoomed-out performance:** alert polygons are decimated by screen size and watch/advisory fills are skipped below zoom 7.5; static fill passes (SPC/WPC/PWPF) skip triangulation while the view is moving; antimeridian-crossing zone rings are unwrapped at build time.
+- **Memory:** decoded animation ring capped at 5 frames / 768 MiB desktop (was 24 frames / 3 GiB); cached-day and recent-loop windows sized to the guaranteed 4-frame floor; secondary panes share the cap.
+- **Basemap tiles:** decoded tile texture cache raised from 192 to 512 tiles, fixing continuous LRU eviction/flicker in 4K viewports (~300 visible tiles).
+- **Watch vs. warning colors:** watches now use a dimmed version of their family color instead of matching the warning polygon exactly — e.g. a Severe Thunderstorm Watch is distinguishable from a Severe Thunderstorm Warning on the map, in 3D, in the Alerts browser, and in the flashing badge. Watches also remain dimmer than neutral warnings.
+
+**UI**
+- **UI scale slider:** added Settings → UI scale (50%–200%) at the very bottom of the slide-out. It scales buttons, map chips, the top badge buttons (scan mode, age, alerts, Forecast, FutureCast) and the bottom timeline bar, on top of the automatic HiDPI scale.
+- The selected UI scale is saved to `site.json` and restored on every launch.
+
 ## v2.0.1 — 2026-12-21
 
 _All platforms: Linux, Windows and Android._

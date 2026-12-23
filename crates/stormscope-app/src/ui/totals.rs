@@ -300,7 +300,7 @@ pub(super) fn totals_hover_tooltip(ui: &egui::Ui, response: &egui::Response, app
     egui::containers::Tooltip::for_widget(response)
         .at_pointer()
         .show(|ui| {
-            super::apply_text_scale(ui, app.sidebar_scale.max(1.0));
+            super::apply_text_scale(ui, app.sidebar_scale.max(0.5));
             station_header(ui, t);
             station_rows(ui, t);
             ui.label(

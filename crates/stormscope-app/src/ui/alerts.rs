@@ -165,24 +165,42 @@ pub(super) fn visible_on_map(state: &crate::state::AppState, w: &Warning) -> boo
     }
 }
 
-/// Map/popup color for an alert by event type (matches the polygon colors).
-pub(super) fn warning_color(w: &Warning) -> egui::Color32 {
+/// Event-family base color shared by warnings and watches.
+fn family_color(w: &Warning) -> Option<egui::Color32> {
     if w.is_tornado() {
-        egui::Color32::from_rgb(255, 45, 45)
+        Some(egui::Color32::from_rgb(255, 45, 45))
     } else if w.is_severe_thunderstorm() {
-        egui::Color32::from_rgb(205, 80, 255)
+        Some(egui::Color32::from_rgb(205, 80, 255))
     } else if w.is_flash_flood() {
-        egui::Color32::from_rgb(80, 255, 120)
+        Some(egui::Color32::from_rgb(80, 255, 120))
     } else if w.is_winter_storm() {
-        // Ice blue: these are the warnings winter radar work is about, and
-        // they used to be the same neutral white as a wind advisory.
-        egui::Color32::from_rgb(150, 210, 255)
+        Some(egui::Color32::from_rgb(150, 210, 255))
+    } else {
+        None
+    }
+}
+
+/// Watches keep their family's hue but are dimmed, so a Severe Thunderstorm
+/// Watch never matches the bright warning polygon it precedes.
+const WATCH_COLOR_DIM: f32 = 0.72;
+
+/// Map/popup color for an alert by event type (matches the polygon colors).
+/// Watches are the same family hue dimmed, so watch and warning boxes read as
+/// related but distinct instead of identical.
+pub(super) fn warning_color(w: &Warning) -> egui::Color32 {
+    let color = if let Some(base) = family_color(w) {
+        base
     } else if w.is_winter_advisory() {
         // Advisories keep the winter identity at lower weight, so a Winter
         // Weather Advisory reads as winter without competing with a warning.
         egui::Color32::from_rgb(118, 165, 210)
     } else {
         egui::Color32::from_white_alpha(140)
+    };
+    if w.is_watch() {
+        color.gamma_multiply(WATCH_COLOR_DIM)
+    } else {
+        color
     }
 }
 
@@ -365,19 +383,9 @@ pub(super) fn significant_priority(w: &Warning) -> Option<u8> {
 /// reach this (see `significant_priority`); the neutral fallback exists so
 /// the helper stays total.
 pub(super) fn pulse_color(w: &Warning) -> egui::Color32 {
-    let base = if w.is_tornado() {
-        egui::Color32::from_rgb(255, 45, 45)
-    } else if w.is_severe_thunderstorm() {
-        egui::Color32::from_rgb(205, 80, 255)
-    } else if w.is_flash_flood() {
-        egui::Color32::from_rgb(80, 255, 120)
-    } else if w.is_winter_storm() {
-        egui::Color32::from_rgb(150, 210, 255)
-    } else {
-        egui::Color32::from_rgb(255, 255, 255)
-    };
-    if w.event.contains("Watch") {
-        base.gamma_multiply(0.72)
+    let base = family_color(w).unwrap_or(egui::Color32::from_rgb(255, 255, 255));
+    if w.is_watch() {
+        base.gamma_multiply(WATCH_COLOR_DIM)
     } else {
         base
     }
@@ -478,12 +486,41 @@ pub(super) fn warning_stack_at<'a>(
     py: f64,
     edge_px: f64,
 ) -> Vec<&'a Warning> {
+    // The live alert set carries hundreds of national watch/advisory polygons.
+    // Convert the pointer's edge reach into degrees so far-away alerts are
+    // rejected from their cheap lon/lat bounding box before projecting every
+    // ring vertex.
+    let (px0, py0) = project(lon, lat);
+    let (px1, _) = project(lon + 1.0, lat);
+    let (_, py1) = project(lon, lat + 1.0);
+    let margin_lon = edge_px / (px1 - px0).abs().max(1e-9) + 1e-9;
+    let margin_lat = edge_px / (py1 - py0).abs().max(1e-9) + 1e-9;
     // (warning, distance to the nearest edge, area) for the edges, and
     // (warning, area) for the containment fallback.
     let mut edges: Vec<(&Warning, f64, f64)> = Vec::new();
     let mut insides: Vec<(&Warning, f64)> = Vec::new();
     for w in alerts {
         let Some(rings) = &w.polygon else { continue };
+        let (mut lo_lon, mut hi_lon) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut lo_lat, mut hi_lat) = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut any = false;
+        for ring in rings {
+            for &(x, y) in ring {
+                any = true;
+                lo_lon = lo_lon.min(x);
+                hi_lon = hi_lon.max(x);
+                lo_lat = lo_lat.min(y);
+                hi_lat = hi_lat.max(y);
+            }
+        }
+        if !any
+            || lon < lo_lon - margin_lon
+            || lon > hi_lon + margin_lon
+            || lat < lo_lat - margin_lat
+            || lat > hi_lat + margin_lat
+        {
+            continue;
+        }
         let mut nearest = f64::INFINITY;
         for ring in rings {
             if ring.len() < 3 {
@@ -702,8 +739,9 @@ pub fn alerts_popup(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) {
                     format!("Zones ({})", all_zones.len()),
                 )
                 .on_hover_text(
-                    "Zone/county-based alerts with no polygon: text and timing only. \
-                     They cannot be drawn or centered on the map.",
+                    "Zone/county-based alerts (winter storm warnings, advisories, \
+                     watches, …) shaded from the bundled NWS zone geometry. Click \
+                     one to center on its shaded zones.",
                 );
                 ui.selectable_value(
                     tab,
@@ -767,8 +805,9 @@ pub fn alerts_popup(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) {
             if *tab == AlertsTab::Zones {
                 ui.label(
                     egui::RichText::new(
-                        "Zone/county alerts have no polygon: text and timing only, \
-                         nothing to draw or center on the map. Click a row for the full text.",
+                        "Zone/county alerts have no storm polygon of their own; \
+                         they are shaded from the bundled NWS zone geometry. \
+                         Click a row to center on its zones and read the full text.",
                     )
                     .weak()
                     .small(),
@@ -2180,8 +2219,11 @@ mod tests {
         state.show_alerts = false;
         assert!(visible_on_map(&state, &wwa));
         assert!(!visible_on_map(&state, &warning));
-        // The shared watch/advisory fill starts at 5%.
+        // The shared watch/advisory fill starts at 5%; the warning-polygon
+        // fill starts at 20% so the stronger warning wash stays readable
+        // without drowning the radar.
         assert!((state.watch_fill - 0.05).abs() < 1e-6);
+        assert!((state.alerts_fill - 0.20).abs() < 1e-6);
     }
 
     /// Watches flash in the family color but dimmed, so they read as less
@@ -2243,6 +2285,25 @@ mod tests {
         assert_ne!(
             warning_color(&warn("n", "Wind Advisory", 35.0, -97.0, true)),
             advisory
+        );
+        // Watches are dimmed versions of their warning family, never the
+        // same color as the matching warning polygon.
+        for event in [
+            "Tornado Watch",
+            "Severe Thunderstorm Watch",
+            "Flash Flood Watch",
+            "Winter Storm Watch",
+        ] {
+            let watch = warning_color(&warn("w", event, 35.0, -97.0, true));
+            let warning_event = event.replace("Watch", "Warning");
+            let warning = warning_color(&warn("v", &warning_event, 35.0, -97.0, true));
+            assert_ne!(watch, warning, "{event} must not match {warning_event}");
+            assert_eq!(watch, warning.gamma_multiply(0.72), "{event}");
+        }
+        assert_ne!(
+            warning_color(&warn("f", "Flood Watch", 35.0, -97.0, true)),
+            warning_color(&warn("g", "Flood Warning", 35.0, -97.0, true)),
+            "neutral watches are dimmer than neutral warnings"
         );
     }
 }

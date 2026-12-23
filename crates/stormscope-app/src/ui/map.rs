@@ -1462,7 +1462,7 @@ pub fn map(ui: &mut egui::Ui, app: &mut StormApp) -> egui::Response {
             p,
             &lines,
             tile_resp.rect,
-            app.sidebar_scale.max(1.0),
+            app.sidebar_scale.max(0.5),
         );
     }
 
@@ -2331,7 +2331,7 @@ fn draw_dbz_crosshair(
         .unwrap_or((view.center_lat, view.center_lon));
     let (vx, vy) = view.lonlat_to_view_px(lon, lat);
     let center = egui::pos2(rect.min.x + vx as f32, rect.min.y + vy as f32);
-    let scale = app.sidebar_scale.max(1.0);
+    let scale = app.sidebar_scale.max(0.5);
     let radius = 21.0 * scale;
     let arm = 30.0 * scale;
     let color = egui::Color32::from_rgb(120, 215, 255);
@@ -3249,7 +3249,7 @@ fn draw_range_rings(painter: &egui::Painter, origin: egui::Pos2, view: &MapView,
             let (vx, vy) = view.lonlat_to_view_px(lon, lat);
             pts.push(egui::pos2(origin.x + vx as f32, origin.y + vy as f32));
         }
-        painter.add(egui::Shape::closed_line(pts, stroke));
+        stroke_closed_polyline(painter, &pts, stroke);
 
         // Distance label on the NE diagonal (off the storm-track arrows and
         // the measure bubble's habitual path).
@@ -3327,7 +3327,9 @@ fn draw_county_borders(
                 })
                 .collect();
             if pts.len() >= 3 {
-                shapes.push(egui::Shape::closed_line(pts, stroke));
+                if let Some(shape) = closed_polyline_shape(&pts, stroke) {
+                    shapes.push(shape);
+                }
             }
         }
     }
@@ -3842,6 +3844,69 @@ fn view_lonlat_bounds(view: &MapView) -> (f64, f64, f64, f64) {
     )
 }
 
+/// Build a closed outline as an **open** egui polyline with the ring's
+/// straightest vertex chosen as the seam (so the closing gap is invisible).
+///
+/// `egui::Shape::closed_line` uses `add_line_loop`, which disables miter
+/// clipping (`CUT_OFF_SHARP_CORNERS = false`): a near-duplicate or hairpin
+/// vertex gives a tiny miter length and a huge spike that shoots across the
+/// map. Alert/zone outlines are full of coastal/county slivers, which is what
+/// produced the long stray white lines. Open polylines cut sharp corners off
+/// safely, so closing them manually avoids the miter explosion while keeping
+/// ordinary corners crisp.
+pub(super) fn closed_polyline_shape(
+    pts: &[egui::Pos2],
+    stroke: egui::Stroke,
+) -> Option<egui::Shape> {
+    let mut clean: Vec<egui::Pos2> = Vec::with_capacity(pts.len());
+    for &p in pts {
+        if clean
+            .last()
+            .is_none_or(|q: &egui::Pos2| q.distance(p) > 1e-3)
+        {
+            clean.push(p);
+        }
+    }
+    while clean.len() > 1 && clean[0].distance(clean[clean.len() - 1]) <= 1e-3 {
+        clean.pop();
+    }
+    match clean.len() {
+        0 | 1 => return None,
+        2 => return Some(egui::Shape::line_segment([clean[0], clean[1]], stroke)),
+        _ => {}
+    }
+    let n = clean.len();
+    let mut seam = 0usize;
+    let mut straightest = -2.0f32;
+    for i in 0..n {
+        let prev = clean[(i + n - 1) % n];
+        let cur = clean[i];
+        let next = clean[(i + 1) % n];
+        let a = (cur - prev).normalized();
+        let b = (next - cur).normalized();
+        let dot = a.dot(b);
+        if dot > straightest {
+            straightest = dot;
+            seam = i;
+        }
+    }
+    let mut line = Vec::with_capacity(n + 1);
+    for k in 0..=n {
+        line.push(clean[(seam + k) % n]);
+    }
+    Some(egui::Shape::line(line, stroke))
+}
+
+pub(super) fn stroke_closed_polyline(
+    painter: &egui::Painter,
+    pts: &[egui::Pos2],
+    stroke: egui::Stroke,
+) {
+    if let Some(shape) = closed_polyline_shape(pts, stroke) {
+        painter.add(shape);
+    }
+}
+
 /// Does this polygon overlap the viewport? Cheap per-frame reject before
 /// projecting and triangulating the (often continental) WPC geometry.
 fn polygon_in_bounds(polygon: &[Vec<(f64, f64)>], bounds: (f64, f64, f64, f64)) -> bool {
@@ -3877,6 +3942,15 @@ fn draw_pwpf(
     // Fills are static art: skip their triangulation while the user is
     // dragging/zooming, then paint them once the view settles. Outlines stay.
     let bounds = view_lonlat_bounds(view);
+    // Fills are static art: while the view is moving (drag/wheel/pinch),
+    // skip their projection + earcut work and paint only the outlines, then
+    // repaint once the view settles.
+    if fills && app.radar_view_change_at.elapsed() < std::time::Duration::from_millis(120) {
+        painter
+            .ctx()
+            .request_repaint_after(std::time::Duration::from_millis(150));
+        return;
+    }
     // Raster ice overlays arrive as RGBA; turn them into an egui texture once.
     if fills && app.state.pwpf_tex.is_none() {
         if let Some(image) = app.state.pwpf_image.clone() {
@@ -3894,7 +3968,7 @@ fn draw_pwpf(
     match &layer.geometry {
         radar_core::pwpf::PwpfGeometry::Vector(features) => {
             let fill_alpha = (app.state.pwpf_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
-            let scale = app.sidebar_scale.max(1.0);
+            let scale = app.sidebar_scale.max(0.5);
             let mut placed_labels: Vec<egui::Rect> = Vec::new();
             for (feature_index, feature) in features.iter().enumerate() {
                 let [red, green, blue] = feature.color;
@@ -3923,15 +3997,17 @@ fn draw_pwpf(
                         for pts in &rings {
                             if pts.len() >= 3 {
                                 if emphasized {
-                                    painter.add(egui::Shape::closed_line(
-                                        pts.clone(),
+                                    stroke_closed_polyline(
+                                        painter,
+                                        pts,
                                         egui::Stroke::new(6.0, color.gamma_multiply(0.30)),
-                                    ));
+                                    );
                                 }
-                                painter.add(egui::Shape::closed_line(
-                                    pts.clone(),
+                                stroke_closed_polyline(
+                                    painter,
+                                    pts,
                                     egui::Stroke::new(if emphasized { 3.2 } else { 1.2 }, color),
-                                ));
+                                );
                             }
                         }
                         // Put the band's amount/probability on the map, the
@@ -4055,6 +4131,12 @@ fn draw_wpc(
     if !app.state.show_wpc || app.state.wpc_layers.is_empty() {
         return;
     }
+    if fills && app.radar_view_change_at.elapsed() < std::time::Duration::from_millis(120) {
+        painter
+            .ctx()
+            .request_repaint_after(std::time::Duration::from_millis(150));
+        return;
+    }
     let bounds = view_lonlat_bounds(view);
     let fill_alpha = (app.state.wpc_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
     for (layer_index, layer) in app.state.wpc_layers.iter().enumerate() {
@@ -4086,15 +4168,17 @@ fn draw_wpc(
                     for pts in &rings {
                         if pts.len() >= 3 {
                             if hovered {
-                                painter.add(egui::Shape::closed_line(
-                                    pts.clone(),
+                                stroke_closed_polyline(
+                                    painter,
+                                    pts,
                                     egui::Stroke::new(6.0, color.gamma_multiply(0.30)),
-                                ));
+                                );
                             }
-                            painter.add(egui::Shape::closed_line(
-                                pts.clone(),
+                            stroke_closed_polyline(
+                                painter,
+                                pts,
                                 egui::Stroke::new(if hovered { 3.2 } else { 1.4 }, color),
-                            ));
+                            );
                         }
                     }
                 }
@@ -4122,6 +4206,12 @@ fn draw_outlooks(
     if !app.state.show_outlook {
         return Vec::new();
     }
+    if fills && app.radar_view_change_at.elapsed() < std::time::Duration::from_millis(120) {
+        painter
+            .ctx()
+            .request_repaint_after(std::time::Duration::from_millis(150));
+        return Vec::new();
+    }
     // Every product loaded for the current day. The fallback keeps a
     // pre-existing single `outlook` drawing while the four-product set is
     // still arriving (e.g. right after launch).
@@ -4140,7 +4230,7 @@ fn draw_outlooks(
     let fill_alpha = (app.state.outlook_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
     // Label/outline sizing follows the same HiDPI scale the rest of the map
     // uses, so labels stay proportional on a 4K desktop and a phone.
-    let scale = app.sidebar_scale.max(1.0);
+    let scale = app.sidebar_scale.max(0.5);
     let mut label_candidates: Vec<OutlookLabel> = Vec::new();
 
     for o in products {
@@ -4180,10 +4270,7 @@ fn draw_outlooks(
                     };
                     for pts in &rings {
                         if pts.len() >= 3 {
-                            painter.add(egui::Shape::closed_line(
-                                pts.clone(),
-                                egui::Stroke::new(width, stroke),
-                            ));
+                            stroke_closed_polyline(painter, pts, egui::Stroke::new(width, stroke));
                         }
                     }
                     // Text label for the area, in SPC's own colour (the same
@@ -4768,7 +4855,7 @@ fn draw_archive_warnings(
         for ring in rings {
             let pts = project_ring(ring, view, origin);
             if pts.len() >= 3 {
-                painter.add(egui::Shape::closed_line(pts, stroke));
+                stroke_closed_polyline(painter, &pts, stroke);
             }
         }
     }
@@ -4823,12 +4910,19 @@ fn draw_warnings(painter: &egui::Painter, origin: egui::Pos2, view: &MapView, ap
     // egui time drives the flash; request_repaint below keeps it animating.
     let now = painter.ctx().input(|i| i.time);
     let mut animating = false;
+    let bounds = view_lonlat_bounds(view);
 
     for w in &app.state.alerts {
         if !super::alerts::visible_on_map(&app.state, w) {
             continue;
         }
         let Some(rings) = &w.polygon else { continue };
+        // The map now carries every national watch/advisory plus the
+        // station-radius warnings; reject off-screen polygons before
+        // projecting and triangulating them.
+        if !polygon_in_bounds(rings, bounds) {
+            continue;
+        }
         let color = super::alerts::warning_color(w);
         let watch = super::alerts::is_watch_layer(w);
 
@@ -4860,20 +4954,58 @@ fn draw_warnings(painter: &egui::Painter, origin: egui::Pos2, view: &MapView, ap
             animating = true;
         }
 
-        // Zone-based watches arrive as a set of county polygons. Draw each
-        // county as its own filled cell with its own outline: the internal
-        // borders are the county grid the user wants to see, matching the
-        // NWS county-based watch graphic.
-        let projected: Vec<Vec<egui::Pos2>> = rings
+        // Zone-based alerts arrive as a set of county/zone ring groups. Draw
+        // each cell with its own outline (the NWS county grid), but level of
+        // detail by screen size: zoomed out to CONUS, hundreds of alerts ×
+        // dozens of rings × hundreds of vertices would otherwise project and
+        // earcut hundreds of thousands of points every frame. Tiny rings are
+        // skipped, mid-sized ones decimated, and near-invisible fills skipped.
+        let px_per_lon_deg = 256.0 * 2f64.powf(view.zoom) / 360.0;
+        let projected: Vec<(Vec<egui::Pos2>, f32)> = rings
             .iter()
-            .filter(|ring| ring.len() >= 3)
-            .map(|ring| {
-                ring.iter()
+            .filter_map(|ring| {
+                if ring.len() < 3 {
+                    return None;
+                }
+                let (mut lo_lon, mut hi_lon) = (f64::INFINITY, f64::NEG_INFINITY);
+                let (mut lo_lat, mut hi_lat) = (f64::INFINITY, f64::NEG_INFINITY);
+                for &(lon, lat) in ring {
+                    lo_lon = lo_lon.min(lon);
+                    hi_lon = hi_lon.max(lon);
+                    lo_lat = lo_lat.min(lat);
+                    hi_lat = hi_lat.max(lat);
+                }
+                let mid_lat = ((lo_lat + hi_lat) * 0.5).clamp(-80.0, 80.0);
+                let lat_scale = 1.0 / mid_lat.to_radians().cos().max(0.15);
+                let w_px = (hi_lon - lo_lon) * px_per_lon_deg;
+                let h_px = (hi_lat - lo_lat) * px_per_lon_deg * lat_scale;
+                let extent = w_px.max(h_px) as f32;
+                if extent < 1.2 {
+                    return None;
+                }
+                let max_pts = if extent < 10.0 {
+                    8
+                } else if extent < 28.0 {
+                    16
+                } else if extent < 64.0 {
+                    32
+                } else {
+                    usize::MAX
+                };
+                let step = if max_pts == usize::MAX {
+                    1
+                } else {
+                    (ring.len() / max_pts).max(1)
+                };
+                let pts: Vec<egui::Pos2> = ring
+                    .iter()
+                    .step_by(step)
                     .map(|&(lon, lat)| {
                         let (vx, vy) = view.lonlat_to_view_px(lon, lat);
                         egui::pos2(origin.x + vx as f32, origin.y + vy as f32)
                     })
-                    .collect()
+                    .collect();
+                (pts.len() >= 3).then_some((pts, extent))
             })
             .collect();
         // Filled at rest; the wash clears while the pointer is on it so the
@@ -4885,8 +5017,19 @@ fn draw_warnings(painter: &egui::Painter, origin: egui::Pos2, view: &MapView, ap
         } else {
             warning_fill_alpha(intensity, app.state.alerts_fill)
         };
-        for pts in &projected {
-            if fill > 0.0 {
+        for (pts, extent) in &projected {
+            // The 5% watch/advisory wash is nearly invisible on a
+            // county-sized cell at regional zoom, while earcutting hundreds
+            // of those cells per frame is what made the zoomed-out map lag.
+            // Below zoom 7.5 draw their outlines only; warnings keep their
+            // stronger wash down to 2.5 px.
+            let draw_fill = fill > 0.0
+                && if watch {
+                    view.zoom >= 7.5 && *extent >= 6.0
+                } else {
+                    *extent >= 2.5
+                };
+            if draw_fill {
                 // Earcut, not `convex_polygon`: zone/watch polygons are
                 // concave (a union of counties is a notched block), and a
                 // convex mesh of a concave ring renders as a starburst of
@@ -4941,16 +5084,18 @@ fn draw_alert_outline(
     // Soft outer glow: two widening, fading strokes behind the edge.
     if glow > 0.0 {
         for (width, alpha) in [(6.0, 0.30), (11.0, 0.15)] {
-            painter.add(egui::Shape::closed_line(
-                pts.to_vec(),
+            stroke_closed_polyline(
+                painter,
+                pts,
                 egui::Stroke::new(width, color.gamma_multiply(alpha * intensity)),
-            ));
+            );
         }
     }
-    painter.add(egui::Shape::closed_line(
-        pts.to_vec(),
+    stroke_closed_polyline(
+        painter,
+        pts,
         egui::Stroke::new(2.0 + 1.5 * intensity, color),
-    ));
+    );
 }
 
 /// Recompute storm tracks when the frame pair or tilt changes. Cheap enough
@@ -5247,6 +5392,15 @@ fn draw_tracks(painter: &egui::Painter, origin: egui::Pos2, view: &MapView, app:
         let (flat, flon) = radar_render::extrapolate(t, NOWCAST_MIN);
         let (fvx, fvy) = view.lonlat_to_view_px(flon, flat);
         let fut = egui::pos2(origin.x + fvx as f32, origin.y + fvy as f32);
+        if pos.distance(fut) > 120.0 {
+            log::debug!(
+                "LONG track {:.0}px at {:.2},{:.2} speed={:.0}",
+                pos.distance(fut),
+                t.lat,
+                t.lon,
+                t.speed_kmh
+            );
+        }
         draw_dashed(painter, pos, fut, dim, 7.0, 5.0);
         painter.circle_stroke(fut, 3.5, egui::Stroke::new(1.5, dim));
 
@@ -5354,7 +5508,7 @@ fn draw_resume_catchup_strip(
     rect: egui::Rect,
     app: &StormApp,
 ) -> f32 {
-    let scale = app.sidebar_scale.clamp(1.0, 1.2);
+    let scale = app.sidebar_scale.clamp(0.5, 1.2);
     let now = ui.ctx().input(|i| i.time) as f32;
     // A slow pulse on the border (the arc spins faster) reads as "working"
     // without looking like an alarm.
@@ -5567,19 +5721,21 @@ pub(super) fn draw_top_badges(
 
     // Forecast and FutureCast are the two primary actions: bigger text and
     // padding, and on Android they get their own row under the status pills.
+    // Every pill follows the same UI scale as the rest of the chrome.
+    let badge_scale = app.sidebar_scale.max(crate::state::UI_SCALE_MIN);
     let is_action = |kind: BadgeKind| matches!(kind, BadgeKind::Forecast | BadgeKind::Futurecast);
     let font_for = |kind: BadgeKind| {
         if cfg!(target_os = "android") {
-            egui::FontId::proportional(if is_action(kind) { 15.0 } else { 11.0 })
+            egui::FontId::proportional(if is_action(kind) { 15.0 } else { 11.0 } * badge_scale)
         } else {
-            egui::FontId::proportional(15.0)
+            egui::FontId::proportional(15.0 * badge_scale)
         }
     };
     let pad_for = |kind: BadgeKind| {
         if cfg!(target_os = "android") && is_action(kind) {
-            egui::vec2(30.0, 16.0)
+            egui::vec2(30.0, 16.0) * badge_scale
         } else {
-            egui::vec2(24.0, 12.0)
+            egui::vec2(24.0, 12.0) * badge_scale
         }
     };
     let galleys: Vec<_> = badges
@@ -5589,12 +5745,12 @@ pub(super) fn draw_top_badges(
                 .fonts_mut(|f| f.layout_no_wrap(b.text.clone(), font_for(b.kind), b.color))
         })
         .collect();
-    let gap = 8.0;
-    let top = rect.min.y + 8.0 + banner_h;
+    let gap = 8.0 * badge_scale;
+    let top = rect.min.y + 8.0 * badge_scale + banner_h;
     // Lay the pills out into rows that fit, then centre each row. Force the
     // Forecast pill to start a fresh row on Android so Forecast and
     // FutureCast always share one row.
-    let avail = (rect.width() - 8.0).max(1.0);
+    let avail = (rect.width() - 8.0 * badge_scale).max(1.0);
     let mut rows: Vec<Vec<usize>> = Vec::new();
     let mut row: Vec<usize> = Vec::new();
     let mut row_w = 0.0;
@@ -5642,9 +5798,9 @@ pub(super) fn draw_top_badges(
         };
         let total = base_total + share * row.len() as f32;
         let mut x = if stretch {
-            rect.min.x + 4.0
+            rect.min.x + 4.0 * badge_scale
         } else {
-            (rect.center().x - total / 2.0).max(rect.min.x + 4.0)
+            (rect.center().x - total / 2.0).max(rect.min.x + 4.0 * badge_scale)
         };
         for &i in row {
             let badge = &badges[i];
@@ -5654,22 +5810,25 @@ pub(super) fn draw_top_badges(
             let w = size.x + pad.x + share;
             let bg = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, size.y + pad.y));
             let hovered = app.top_badge_hovered == Some(badge.kind);
-            painter.rect_filled(bg, 7.0, egui::Color32::from_black_alpha(230));
+            painter.rect_filled(bg, 7.0 * badge_scale, egui::Color32::from_black_alpha(230));
             if badge.pulse {
                 // Flash: a glow ring whose width and opacity follow the phase.
                 painter.rect_stroke(
-                    bg.expand(1.0 + 2.0 * flash),
-                    9.0,
-                    egui::Stroke::new(2.0, badge.color.gamma_multiply(0.35 + 0.5 * flash)),
+                    bg.expand((1.0 + 2.0 * flash) * badge_scale),
+                    9.0 * badge_scale,
+                    egui::Stroke::new(
+                        2.0 * badge_scale,
+                        badge.color.gamma_multiply(0.35 + 0.5 * flash),
+                    ),
                     egui::StrokeKind::Outside,
                 );
             }
             if !hovered {
                 painter.rect_stroke(
                     bg,
-                    7.0,
+                    7.0 * badge_scale,
                     egui::Stroke::new(
-                        if badge.pulse { 1.8 } else { 1.0 },
+                        if badge.pulse { 1.8 } else { 1.0 } * badge_scale,
                         badge.color.gamma_multiply(0.5),
                     ),
                     egui::StrokeKind::Outside,
@@ -5688,7 +5847,7 @@ pub(super) fn draw_top_badges(
             rects.push((badge.kind, bg));
             x += w + gap;
         }
-        y += row_h + 6.0;
+        y += row_h + 6.0 * badge_scale;
     }
 
     // Interactive pills: alerts opens the browser, forecast opens the window.
@@ -5886,7 +6045,7 @@ fn warning_hover_tooltip(ui: &egui::Ui, response: &egui::Response, app: &StormAp
             // Tooltips live in their own layer, so they do not inherit the
             // per-panel scaling; give the text the same monitor-aware scale
             // as the sidebar and the windows.
-            super::apply_text_scale(ui, app.sidebar_scale.max(1.0));
+            super::apply_text_scale(ui, app.sidebar_scale.max(0.5));
             super::alerts::brief_alert_ui(ui, w, site_lat, site_lon, &app.state.site_id);
             if !behind.is_empty() {
                 ui.label(
@@ -6354,7 +6513,7 @@ fn wpc_hover_tooltip(ui: &egui::Ui, response: &egui::Response, app: &StormApp) {
     egui::containers::Tooltip::for_widget(response)
         .at_pointer()
         .show(|ui| {
-            super::apply_text_scale(ui, app.sidebar_scale.max(1.0));
+            super::apply_text_scale(ui, app.sidebar_scale.max(0.5));
             ui.horizontal(|ui| {
                 ui.colored_label(color, "●");
                 ui.strong(format!(
@@ -6421,7 +6580,7 @@ fn pwpf_hover_tooltip(ui: &egui::Ui, response: &egui::Response, app: &StormApp) 
     egui::containers::Tooltip::for_widget(response)
         .at_pointer()
         .show(|ui| {
-            super::apply_text_scale(ui, app.sidebar_scale.max(1.0));
+            super::apply_text_scale(ui, app.sidebar_scale.max(0.5));
             ui.horizontal(|ui| {
                 ui.colored_label(color, "●");
                 ui.strong(title);
@@ -6475,7 +6634,7 @@ fn outlook_hover_tooltip(ui: &egui::Ui, response: &egui::Response, app: &StormAp
     egui::containers::Tooltip::for_widget(response)
         .at_pointer()
         .show(|ui| {
-            super::apply_text_scale(ui, app.sidebar_scale.max(1.0));
+            super::apply_text_scale(ui, app.sidebar_scale.max(0.5));
             let prob = o.ty.is_probability();
             ui.horizontal(|ui| {
                 ui.colored_label(color, "●");

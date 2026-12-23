@@ -20,8 +20,10 @@ use std::time::Duration;
 /// app name + a way to reach an operator).
 const USER_AGENT: &str = "stormscope/0.1 (+https://github.com/photon01666/stormscope)";
 
-/// How far back an archive request reaches when listing a day's volumes.
-const ARCHIVE_MAX_VOLUMES: usize = 24;
+/// Archive windows are sized to the ring's guaranteed floor: loading a larger
+/// window than the memory budget can retain would evict its oldest scans
+/// mid-load and make the ◀/▶ window paging skip frames.
+const ARCHIVE_MAX_VOLUMES: usize = crate::state::MIN_RING_FRAMES;
 
 /// How often the SPC outlook is re-fetched. SPC issues outlooks only a few
 /// times per day, so 10 minutes is plenty and costs ~6 requests/hour.
@@ -527,7 +529,7 @@ pub fn run(
                                 .send(DataMsg::Error(format!("no cached {site} scans for {date}")));
                             return;
                         }
-                        let len = crate::state::RING_CAPACITY.min(day.len());
+                        let len = crate::state::MIN_RING_FRAMES.min(day.len());
                         let center = day
                             .partition_point(|v| v.start < target)
                             .min(day.len().saturating_sub(1));
@@ -2368,17 +2370,29 @@ fn load_recent_window(
     log::info!("{label} loop loaded for {site}");
 }
 
-/// Load the newest ~1 hour of scans (~13 at NEXRAD's ~4.5-min cadence).
+/// Load the newest scans that fit the ring's guaranteed floor (4 frames,
+/// about 20 minutes at NEXRAD's ~5-minute volume cadence). The loop is
+/// deliberately memory-capped instead of holding an hour of decoded volumes.
 fn load_last_hour(
     source: &S3Source,
     site: &str,
     out: &Sender<DataMsg>,
     cancel: &std::sync::atomic::AtomicBool,
 ) {
-    load_recent_window(source, site, 13, "last hour", true, None, out, cancel);
+    load_recent_window(
+        source,
+        site,
+        crate::state::MIN_RING_FRAMES,
+        "recent loop",
+        true,
+        None,
+        out,
+        cancel,
+    );
 }
 
-/// Load the newest ~2 hours of scans (~24 at NEXRAD's ~4.5-min cadence).
+/// Load the newest scans from the recent two-hour window into the bounded
+/// loop (capped to the ring's guaranteed frame count).
 ///
 /// Does not clear the ring: the live poller's newest frame is often ahead of
 /// the archive listing, and clearing it made the map jump backwards to the
@@ -2395,8 +2409,8 @@ fn load_last_two_hours(
     load_recent_window(
         source,
         site,
-        24,
-        "last 2 hours",
+        crate::state::MIN_RING_FRAMES,
+        "recent loop",
         false,
         Some((after, before)),
         out,
@@ -2490,7 +2504,7 @@ fn exact_watch_warning_at(alerts: &AlertSource, points: &[(f64, f64)]) -> Option
 #[cfg(target_os = "android")]
 fn nearby_watch_warning(alerts: &AlertSource, points: &[(f64, f64)]) -> Option<bool> {
     let mut all = alerts.active_all().ok()?;
-    crate::geodata::enrich_zone_warnings(&mut all, false);
+    crate::geodata::enrich_zone_warnings(&mut all);
     Some(
         all.iter()
             .any(|w| is_watch_or_warning(w) && crate::voice::near_points(w, points)),
@@ -2528,10 +2542,12 @@ fn refresh_alerts_at_station(
     };
     match a.active_at_point(site.latitude, site.longitude) {
         Ok(mut w) => {
+            // Bundled county/forecast/fire zones first (no API round trips);
+            // the on-demand NWS fallback only handles zones the asset lacks.
+            crate::geodata::enrich_zone_warnings(&mut w);
             if let Some(zones) = zones.as_mut() {
                 zones.enrich(&mut w);
             }
-            crate::geodata::enrich_zone_warnings(&mut w, false);
             log::debug!("{} alerts apply to {}", w.len(), site.id);
             // Desktop speech must not depend on the UI frame loop (a hidden
             // Wayland workspace may not receive frame callbacks). Android's
@@ -2595,6 +2611,26 @@ fn refresh_mcds(
     });
 }
 
+/// Alerts whose polygon centroid is within `radius_km` of (lat, lon).
+/// Zone-only alerts must be enriched first so they have a centroid.
+fn alerts_within(
+    warnings: &[radar_core::warnings::Warning],
+    lat: f64,
+    lon: f64,
+    radius_km: f64,
+) -> Vec<radar_core::warnings::Warning> {
+    warnings
+        .iter()
+        .filter(|w| !w.is_marine())
+        .filter(|w| {
+            w.centroid().is_some_and(|(clat, clon)| {
+                radar_core::sites::haversine_km(lat, lon, clat, clon) <= radius_km
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 fn refresh_alerts(
     alerts: &Option<AlertSource>,
     site: &str,
@@ -2605,36 +2641,32 @@ fn refresh_alerts(
     let (lat, lon) = radar_core::sites::site(site)
         .map(|s| (s.latitude, s.longitude))
         .unwrap_or((35.3331, -97.2778));
-    match a.active_near(lat, lon, crate::state::STATION_ALERT_RADIUS_KM) {
-        Ok(mut w) => {
-            crate::geodata::enrich_zone_warnings(&mut w, false);
-            let n = w.len();
+    // One nationwide listing feeds both the station-radius sweep and the
+    // nationwide browser/map set. Enrich zone-based alerts *before* the
+    // radius filter: winter storm warnings, advisories and most watches have
+    // no NWS polygon of their own, so without bundled zone geometry they have
+    // no centroid and were silently dropped from the map (only the single
+    // zone covering the radar site arrived through the point fast lane).
+    match a.active_all() {
+        Ok(mut all) => {
+            crate::geodata::enrich_zone_warnings(&mut all);
+            let near = alerts_within(&all, lat, lon, crate::state::STATION_ALERT_RADIUS_KM);
+            let n = near.len();
             #[cfg(not(target_os = "android"))]
-            crate::voice::notify_near(&w);
-            let _ = out.send(DataMsg::Alerts(w));
+            crate::voice::notify_near(&near);
+            let _ = out.send(DataMsg::Alerts(near));
             let _ = out.send(DataMsg::Status(format!("{n} active alerts")));
+            if include_all {
+                log::debug!("{} active alerts nationwide", all.len());
+                #[cfg(not(target_os = "android"))]
+                crate::voice::notify_near(&all);
+                let _ = out.send(DataMsg::AllAlerts(all));
+            }
         }
         Err(e) => {
             log::warn!("alerts fetch failed: {e:#}");
             let _ = out.send(DataMsg::Error(format!("alerts: {e:#}")));
         }
-    }
-    if !include_all {
-        // Secondary panes mirror pane 1's nationwide set through the UI; one
-        // fetch is enough and keeps the NWS request count flat as panes grow.
-        return;
-    }
-    // The alerts browser also wants the nationwide picture. Same request
-    // cadence, one extra listing per 5 minutes.
-    match a.active_all() {
-        Ok(mut w) => {
-            crate::geodata::enrich_zone_warnings(&mut w, true);
-            log::debug!("{} active alerts nationwide", w.len());
-            #[cfg(not(target_os = "android"))]
-            crate::voice::notify_near(&w);
-            let _ = out.send(DataMsg::AllAlerts(w));
-        }
-        Err(e) => log::warn!("nationwide alerts fetch failed: {e:#}"),
     }
 }
 
@@ -2909,6 +2941,49 @@ mod tests {
         for event in ["Wind Advisory", "Special Weather Statement"] {
             assert!(!is_watch_or_warning(&warning(event)), "{event}");
         }
+    }
+
+    /// The station-radius sweep filters by polygon centroid, so forecast-zone
+    /// alerts (winter storm warnings/advisories, most watches) must be given
+    /// bundled zone geometry *before* the radius filter or they vanish from
+    /// the map. A distant zone warning must still be excluded.
+    #[test]
+    fn near_alerts_include_enriched_forecast_zone_warnings() {
+        let zone_alert = |id: &str, event: &str, zones: &[&str]| radar_core::warnings::Warning {
+            id: id.into(),
+            event: event.into(),
+            severity: "Severe".into(),
+            urgency: "Expected".into(),
+            expires: Utc::now(),
+            office: "TOP".into(),
+            headline: String::new(),
+            description: String::new(),
+            instruction: String::new(),
+            area: String::new(),
+            polygon: None,
+            zone_urls: zones
+                .iter()
+                .map(|z| format!("https://api.weather.gov/zones/forecast/{z}"))
+                .collect(),
+            zone_only: true,
+        };
+        let mut alerts = vec![
+            zone_alert(
+                "near",
+                "Winter Storm Warning",
+                &["KSZ024", "KSZ037", "KSZ038"],
+            ),
+            zone_alert("near-adv", "Winter Weather Advisory", &["KSZ026", "KSZ039"]),
+            zone_alert("far", "Winter Storm Warning", &["KSZ001"]),
+        ];
+        crate::geodata::enrich_zone_warnings(&mut alerts);
+        assert!(
+            alerts.iter().all(|w| w.polygon.is_some()),
+            "all bundled forecast zones shade"
+        );
+        let near = alerts_within(&alerts, 38.9969, -96.2325, 400.0);
+        let ids: Vec<&str> = near.iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(ids, vec!["near", "near-adv"]);
     }
 
     /// Regression: a local calendar day starts at midnight in the device

@@ -23,6 +23,33 @@ pub fn is_watch_layer_event(event: &str) -> bool {
     is_watch_event(event) || is_advisory_event(event)
 }
 
+/// Marine forecast-zone code prefixes used by NWS (e.g. `PKZ036`, `GMZ430`,
+/// `AMZ711`). Land forecast zones start with a two-letter state code plus `Z`.
+pub fn is_marine_zone_url(url: &str) -> bool {
+    let code = url.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    if code.len() != 6 {
+        return false;
+    }
+    matches!(
+        &code[..3],
+        "AMZ"
+            | "ANZ"
+            | "GMZ"
+            | "LCZ"
+            | "LEZ"
+            | "LHZ"
+            | "LMZ"
+            | "LOZ"
+            | "LSZ"
+            | "PHZ"
+            | "PKZ"
+            | "PMZ"
+            | "PSZ"
+            | "PZZ"
+            | "SLZ"
+    )
+}
+
 /// One active NWS alert with an optional polygon geometry.
 #[derive(Clone, Debug)]
 pub struct Warning {
@@ -108,6 +135,36 @@ impl Warning {
         is_watch_layer_event(&self.event)
     }
 
+    /// Whether this alert is for NOAA marine/offshore waters rather than
+    /// land. Small Craft Advisories, Gale/Storm Watches and marine warnings
+    /// use marine forecast zones (`AMZ…`, `GMZ…`, `PZZ…`, …) whose outlines
+    /// cover huge offshore grids; drawing them on the land radar map is
+    /// visual noise (long white lines over the ocean). They remain in the
+    /// Alerts browser but are kept off the map layers.
+    pub fn is_marine(&self) -> bool {
+        let zones_say_marine =
+            !self.zone_urls.is_empty() && self.zone_urls.iter().all(|url| is_marine_zone_url(url));
+        if zones_say_marine {
+            return true;
+        }
+        // Polygon-only marine products have no zone URLs (or a MultiPolygon
+        // storm warning); recognise them by their exact NWS event names.
+        // Never use substrings here: "Winter Storm Warning" contains "Storm
+        // Warning" and "Winter Storm Watch" contains "Storm Watch", but both
+        // are land products.
+        matches!(
+            self.event.as_str(),
+            "Small Craft Advisory"
+                | "Gale Watch"
+                | "Gale Warning"
+                | "Storm Watch"
+                | "Storm Warning"
+                | "Brisk Wind Advisory"
+                | "Special Marine Warning"
+                | "Marine Weather Statement"
+        ) || self.event.contains("Freezing Spray")
+    }
+
     /// The short-fused, storm-based winter products (the ones the radar can
     /// actually see: snow squalls, blizzards, ice storms). Freeze/frost
     /// products are excluded on purpose — they are not storms, and treating
@@ -144,5 +201,59 @@ impl Warning {
             ]
             .iter()
             .any(|family| self.event.contains(family))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn alert(event: &str, zones: &[&str]) -> Warning {
+        Warning {
+            id: event.into(),
+            event: event.into(),
+            severity: "Moderate".into(),
+            urgency: "Expected".into(),
+            expires: Utc::now(),
+            office: "TOP".into(),
+            headline: String::new(),
+            description: String::new(),
+            instruction: String::new(),
+            area: String::new(),
+            polygon: None,
+            zone_urls: zones
+                .iter()
+                .map(|z| format!("https://api.weather.gov/zones/forecast/{z}"))
+                .collect(),
+            zone_only: true,
+        }
+    }
+
+    #[test]
+    fn marine_products_are_separate_from_land_winter_products() {
+        assert!(alert("Small Craft Advisory", &["AMZ711"]).is_marine());
+        assert!(alert("Gale Watch", &["ANZ450"]).is_marine());
+        assert!(alert("Dense Fog Advisory", &["GMZ430"]).is_marine());
+        // Exact event names / zone prefixes only: Winter Storm Warning and
+        // Winter Storm Watch are land products despite containing "Storm
+        // Warning"/"Storm Watch".
+        assert!(!alert("Winter Storm Warning", &["KSZ038"]).is_marine());
+        assert!(!alert("Winter Storm Watch", &["KSZ038"]).is_marine());
+        assert!(!alert("Dense Fog Advisory", &["KSZ038"]).is_marine());
+        assert!(!alert("Wind Advisory", &["SDZ003"]).is_marine());
+        assert!(
+            alert(
+                "Tornado Watch",
+                &[
+                    "https://api.weather.gov/zones/county/KSC001",
+                    "https://api.weather.gov/zones/forecast/GMZ430"
+                ]
+            )
+            .zone_urls
+            .iter()
+            .any(|u| is_marine_zone_url(u)),
+            "marine URL helper recognises GMZ"
+        );
     }
 }

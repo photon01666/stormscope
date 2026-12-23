@@ -8,30 +8,30 @@ use radar_render::MapView;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-/// How many decoded volumes are kept resident for looping. 24 scans ≈ 2 hours
-/// of wall-clock radar time — but the *memory budget* below is the binding
-/// limit in practice (a decoded volume runs 150-200 MB), so the ring doesn't
-/// pin ~5 GB of RAM on a machine that has other work to do.
+/// How many decoded volumes are kept resident for looping. 5 scans ≈ 25
+/// minutes of wall-clock radar time: enough for a live loop without pinning
+/// gigabytes of decoded gates.
 ///
-/// Android gets a much smaller ring: phone memory is shared with the OS and
-/// the per-app native budget is nowhere near a desktop's.
-#[cfg(not(target_os = "android"))]
-pub const RING_CAPACITY: usize = 24;
-#[cfg(target_os = "android")]
-pub const RING_CAPACITY: usize = 24;
+/// Android gets the same small ring; phones are shared with the OS and the
+/// per-app native budget is much tighter.
+pub const RING_CAPACITY: usize = 5;
 
 /// Resident-memory budget for the animation ring. Evicting oldest-first down
 /// to this keeps the app's footprint predictable: leaving it open all night
 /// must not push the system into swap (and, on a shared-memory GPU, into
-/// driver buffer-eviction stalls that stutter the whole desktop).
+/// driver buffer-eviction stalls that stutter the whole desktop). A decoded
+/// volume runs ~125 MB, so 768 MiB fits the five-frame ring with headroom
+/// and trims to four if a volume comes in unusually large.
 #[cfg(not(target_os = "android"))]
-pub const RING_BUDGET_BYTES: usize = 3 * 1024 * 1024 * 1024;
+pub const RING_BUDGET_BYTES: usize = 768 * 1024 * 1024;
 #[cfg(target_os = "android")]
 pub const RING_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 
 /// Never trim below this many frames — a loop needs a few scans to be a loop.
+/// Archive windows and explicit "recent loop" loads are sized to this floor,
+/// so a loaded window is never partially evicted by the memory budget.
 #[cfg(not(target_os = "android"))]
-pub const MIN_RING_FRAMES: usize = 8;
+pub const MIN_RING_FRAMES: usize = 4;
 #[cfg(target_os = "android")]
 pub const MIN_RING_FRAMES: usize = 3;
 
@@ -405,15 +405,24 @@ pub fn merge_alerts(
     out
 }
 
-/// Watches are large, national boxes: a site-radius alert fetch can miss a
-/// watch that still belongs on the map. Add every watch from the nationwide
-/// list the site list does not already carry, preserving order.
-pub fn merge_watches(
+/// Watches and advisories are large, national boxes: a site-radius alert
+/// fetch can miss one that still belongs on the map (and advisories share the
+/// watch layer). Add every watch/advisory from the nationwide list the site
+/// list does not already carry, preserving order; if a live copy came in
+/// unshaded, prefer the nationwide copy's zone geometry.
+pub fn merge_watch_layer(
     mut live: Vec<radar_core::warnings::Warning>,
     all: &[radar_core::warnings::Warning],
 ) -> Vec<radar_core::warnings::Warning> {
     for w in all {
-        if w.event.contains("Watch") && !live.iter().any(|x| x.id == w.id) {
+        if !w.is_watch_layer() || w.is_marine() {
+            continue;
+        }
+        if let Some(existing) = live.iter_mut().find(|x| x.id == w.id) {
+            if existing.polygon.is_none() && w.polygon.is_some() {
+                *existing = w.clone();
+            }
+        } else {
             live.push(w.clone());
         }
     }
@@ -1317,6 +1326,9 @@ pub struct AppState {
     /// When true the next map click drops a new marker (the "＋ Place"
     /// toggle; Shift+click works regardless).
     pub add_marker_mode: bool,
+    /// Manual UI scale multiplier for buttons/chips and the bottom timeline
+    /// bar, on top of the automatic HiDPI scale (persisted in site.json).
+    pub ui_scale: f32,
     /// Keep the controls sidebar open instead of auto-hiding it.
     /// Unpinned (default) the sidebar slides away and reappears when the
     /// pointer touches the left edge.
@@ -1557,6 +1569,7 @@ impl Default for AppState {
             .and_then(moment_from_label)
             .unwrap_or(Moment::Reflectivity);
         let saved_radar_sweep_animation = site_prefs.radar_sweep_animation.unwrap_or(true);
+        let saved_ui_scale = sanitize_ui_scale(site_prefs.ui_scale.unwrap_or(1.0));
         let saved_pane_count = site_prefs.pane_count.clamp(1, max_radar_panes());
         let mut secondary_radar_panes: Vec<RadarPane> =
             (0..3).map(|_| RadarPane::default()).collect();
@@ -1665,7 +1678,7 @@ impl Default for AppState {
             storm_watch_polled_at: f64::NEG_INFINITY,
             alerts_hover: None,
             alerts_map_stack: Vec::new(),
-            alerts_fill: 0.45,
+            alerts_fill: 0.20,
             outlook_hover: None,
             outlook_hover_ty: None,
             outlook_label_hits: Vec::new(),
@@ -1924,7 +1937,7 @@ impl Default for AppState {
             futurecast_playing: layers.contains("futurecast"),
             futurecast_last_step: 0.0,
             view3d_alerts: true,
-            view3d_alerts_fill: 0.45,
+            view3d_alerts_fill: 0.20,
             view3d_alerts_top_kft: 30.0,
             // A typical central-US supercell motion: east/southeast at 30 kt.
             srm_dir_deg: 275.0,
@@ -2014,6 +2027,7 @@ impl Default for AppState {
             ime_was_focused: false,
             ime_last_text: None,
             add_marker_mode: false,
+            ui_scale: saved_ui_scale,
             sidebar_pinned: false,
             sidebar_dismissed: false,
             measure_mode: false,
@@ -2395,6 +2409,22 @@ struct SitePrefs {
     /// Continuous radar loop on/off. Shared by Linux, Windows and Android.
     #[serde(default)]
     radar_sweep_animation: Option<bool>,
+    /// Manual UI scale multiplier (buttons, chips, bottom timeline bar).
+    #[serde(default)]
+    ui_scale: Option<f32>,
+}
+
+/// Bounds for the Settings → UI scale slider.
+pub const UI_SCALE_MIN: f32 = 0.5;
+pub const UI_SCALE_MAX: f32 = 2.0;
+pub const UI_SCALE_STEP: f32 = 0.05;
+
+pub fn sanitize_ui_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX)
+    } else {
+        1.0
+    }
 }
 
 fn load_site_prefs() -> SitePrefs {
@@ -2535,6 +2565,7 @@ impl AppState {
             pane_count: self.futurecast_pane_restore.unwrap_or(self.radar_panes),
             panes,
             radar_sweep_animation: Some(self.radar_sweep_animation),
+            ui_scale: Some(sanitize_ui_scale(self.ui_scale)),
         };
         let Ok(json) = serde_json::to_string_pretty(&prefs) else {
             return;
@@ -2982,6 +3013,24 @@ mod tests {
     fn default_mcd_fill_is_five_percent() {
         assert!((AppState::default().mcd_fill - 0.05).abs() < 1e-6);
     }
+
+    #[test]
+    fn ui_scale_sanitizes_and_persists_in_site_prefs() {
+        assert_eq!(sanitize_ui_scale(f32::NAN), 1.0);
+        assert_eq!(sanitize_ui_scale(0.1), UI_SCALE_MIN);
+        assert_eq!(sanitize_ui_scale(9.0), UI_SCALE_MAX);
+
+        let prefs = SitePrefs {
+            ui_scale: Some(1.35),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&prefs).unwrap();
+        let back: SitePrefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.ui_scale, Some(1.35));
+        // Existing site.json files without the field still load at 100%.
+        let legacy: SitePrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.ui_scale, None);
+    }
     use radar_core::VolumeMeta;
 
     fn at(minute: u32) -> DateTime<Utc> {
@@ -3158,6 +3207,56 @@ mod tests {
         assert_eq!(ids, vec!["a", "b", "c"]);
     }
 
+    /// The national merge carries watches *and* advisories onto the shared
+    /// watch/advisory map layer, and prefers the shaded copy when the live
+    /// alert arrived without geometry. Warnings stay station-local.
+    #[test]
+    fn watch_layer_merge_includes_advisories_and_keeps_plain_warnings_local() {
+        let alert = |id: &str, event: &str, polygon: Option<Vec<Vec<(f64, f64)>>>| {
+            radar_core::warnings::Warning {
+                id: id.into(),
+                event: event.into(),
+                severity: "Moderate".into(),
+                urgency: "Expected".into(),
+                expires: Utc::now(),
+                office: "TOP".into(),
+                headline: String::new(),
+                description: String::new(),
+                instruction: String::new(),
+                area: String::new(),
+                polygon,
+                zone_urls: Vec::new(),
+                zone_only: true,
+            }
+        };
+        let square = Some(vec![vec![
+            (-96.0, 39.0),
+            (-95.0, 39.0),
+            (-95.0, 40.0),
+            (-96.0, 40.0),
+            (-96.0, 39.0),
+        ]]);
+        let live = vec![alert("wwa", "Winter Weather Advisory", None)];
+        let all = vec![
+            alert("wwa", "Winter Weather Advisory", square.clone()),
+            alert("ws", "Winter Storm Watch", square.clone()),
+            alert("wsw", "Winter Storm Warning", square.clone()),
+            alert("sc", "Small Craft Advisory", square),
+        ];
+        let merged = merge_watch_layer(live, &all);
+        let ids: Vec<&str> = merged.iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(ids, vec!["wwa", "ws"]);
+        assert!(
+            merged[0].polygon.is_some(),
+            "live advisory upgraded to its shaded nationwide copy"
+        );
+        assert!(
+            !merged.iter().any(|w| w.is_marine()),
+            "marine-zone advisories stay in the browser, off the land map"
+        );
+        assert!(merged.iter().all(|w| !w.is_tornado()));
+    }
+
     /// Scrubbing back in Archive mode must not be yanked forward when an older
     /// scan backfills in ahead of the playhead.
     #[test]
@@ -3282,7 +3381,8 @@ mod tests {
             "fixture should be ~1 MB, got {per_frame}"
         );
 
-        // Budget for ~4 frames, with a floor of MIN_RING_FRAMES (8).
+        // Budget for ~4 frames, with a floor of MIN_RING_FRAMES and a five-
+        // frame capacity (whichever binds first).
         s.ring_budget_bytes = per_frame * 4;
         for m in 0..30u32 {
             let mut v = (*big).clone();
@@ -3292,6 +3392,7 @@ mod tests {
         // Floor wins over the budget until the frame count exceeds it.
         assert_eq!(s.ring.len(), MIN_RING_FRAMES);
         assert!(s.ring_bytes <= per_frame * MIN_RING_FRAMES + per_frame);
+        assert!(s.ring.len() <= RING_CAPACITY);
         assert_eq!(s.ring_bytes, s.ring.iter().map(|f| f.bytes).sum::<usize>());
         // The newest frame is what Live mode shows.
         assert_eq!(s.playhead, s.ring.len() - 1);

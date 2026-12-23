@@ -44,12 +44,16 @@ const USER_AGENT: &str = "stormscope/0.1 (+https://github.com/photon01666/storms
 /// pace the queue, otherwise a warm 100-tile cache takes seconds to trickle
 /// in and looks like re-downloading.
 const MAX_IN_FLIGHT: usize = 8;
-/// Decoded textures kept alive. 192 x 256x256 RGBA = 48 MB of GPU/system
-/// memory — this is a *cache*, not a working set (a full viewport is ~30-90
-/// tiles), and on shared-memory GPUs every tile here competes with system
-/// RAM: an oversized cap under memory pressure is what makes the GPU driver
-/// stall on buffer eviction (whole-desktop stutter).
-const TEXTURE_CACHE_TILES: usize = 192;
+/// Decoded textures kept alive.
+///
+/// This must exceed the largest visible working set or the LRU thrashes:
+/// every painted tile is `get`-touched, and a cache smaller than the viewport
+/// evicts the tiles it painted first, re-reads them from disk next frame, and
+/// the basemap flickers between sharp tile, ancestor and placeholder. At
+/// 3838×2114 with zoom 7.5 (tile zoom 8, 181 px tiles) a full-screen map needs
+/// ~23×13 = 299 tiles; 512 leaves room for the parent tiles drawn during a
+/// zoom transition. 512 × 256×256 RGBA ≈ 134 MB of GPU/shared memory.
+const TEXTURE_CACHE_TILES: usize = 512;
 const TILE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Minimum gap between actual *network* requests (enforced inside workers by
 /// `NetGate`, so cached tiles never wait on it). Wikimedia rate-limits

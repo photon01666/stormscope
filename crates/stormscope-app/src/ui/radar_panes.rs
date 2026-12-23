@@ -22,7 +22,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut StormApp) -> bool {
     }
 
     let full = ui.available_rect_before_wrap();
-    let scale = app.sidebar_scale.max(1.0);
+    let scale = app.sidebar_scale.max(0.5);
     let gap = (3.0 * scale).max(2.0);
     let maximized = app.state.maximized_pane;
     // A maximized pane takes the whole central area; otherwise the grid.
@@ -281,7 +281,7 @@ fn show_secondary(
 pub fn show_fullscreen(ui: &mut egui::Ui, app: &mut StormApp) {
     let count = app.state.radar_panes.clamp(1, max_radar_panes());
     let full = ui.available_rect_before_wrap();
-    let gap = (2.0 * app.sidebar_scale.max(1.0)).max(1.0);
+    let gap = (2.0 * app.sidebar_scale.max(0.5)).max(1.0);
     let rects = pane_rects(full, count, gap);
     ui.painter().rect_filled(full, 0.0, Color32::BLACK);
     ui.scope_builder(egui::UiBuilder::new().max_rect(rects[0]), |ui| {
@@ -297,7 +297,7 @@ pub fn show_fullscreen(ui: &mut egui::Ui, app: &mut StormApp) {
                 slot,
                 *rect,
                 full,
-                app.sidebar_scale.max(1.0),
+                app.sidebar_scale.max(0.5),
                 false,
             );
         }
@@ -495,7 +495,7 @@ fn draw_secondary_pane(
             != app.state.all_alerts.first().map(|w| w.id.as_str())
     {
         pane.state.all_alerts = app.state.all_alerts.clone();
-        pane.state.alerts = crate::state::merge_watches(
+        pane.state.alerts = crate::state::merge_watch_layer(
             crate::state::merge_alerts(&pane.state.alerts_slow, &pane.state.alerts_fast),
             &pane.state.all_alerts,
         );

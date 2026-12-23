@@ -126,10 +126,11 @@ pub(super) fn draw_mcds(
         if let Some(mesh) = super::map::triangulate(std::slice::from_ref(&pts), fill) {
             painter.add(egui::Shape::mesh(mesh));
         }
-        painter.add(egui::Shape::closed_line(
-            pts.clone(),
+        super::map::stroke_closed_polyline(
+            painter,
+            &pts,
             egui::Stroke::new(if hovered { 2.6 } else { 1.6 }, color),
-        ));
+        );
         let n = pts.len() as f32;
         let centroid = egui::pos2(
             pts.iter().map(|p| p.x).sum::<f32>() / n,
@@ -187,7 +188,7 @@ pub(super) fn lsr_hover_tooltip(ui: &egui::Ui, response: &egui::Response, app: &
     egui::containers::Tooltip::for_widget(response)
         .at_pointer()
         .show(|ui| {
-            super::apply_text_scale(ui, app.sidebar_scale.max(1.0));
+            super::apply_text_scale(ui, app.sidebar_scale.max(0.5));
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(color, "●");
                 ui.strong(&r.event);
@@ -237,7 +238,7 @@ pub(super) fn mcd_hover_tooltip(ui: &egui::Ui, response: &egui::Response, app: &
     egui::containers::Tooltip::for_widget(response)
         .at_pointer()
         .show(|ui| {
-            super::apply_text_scale(ui, app.sidebar_scale.max(1.0));
+            super::apply_text_scale(ui, app.sidebar_scale.max(0.5));
             ui.horizontal(|ui| {
                 ui.colored_label(mcd_color(), "●");
                 ui.strong(format!("Mesoscale Discussion {}", m.number));

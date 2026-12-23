@@ -1093,11 +1093,7 @@ impl StormApp {
         state.view = crate::state::view_for_site(site_id);
         state.view.width_px = 1280.0;
         state.view.height_px = 800.0;
-        state.ring_budget_bytes = if cfg!(target_os = "android") {
-            600 * 1024 * 1024
-        } else {
-            900 * 1024 * 1024
-        };
+        state.ring_budget_bytes = crate::state::RING_BUDGET_BYTES;
         state.startup_radar_visible = true;
         state.radar_panes = 1;
 
@@ -1697,9 +1693,10 @@ impl StormApp {
         self.state.alerts_focus_at = 0.0;
         self.state.alert_detail = None;
         self.map_alert_cycle = None;
-        // Watches are national; keep the shared set and drop the old site's
-        // warning polygons until the new station's alerts arrive.
-        self.state.alerts = crate::state::merge_watches(Vec::new(), &self.state.all_alerts);
+        // Watches and advisories are national; keep the shared set and drop
+        // the old site's warning polygons until the new station's alerts
+        // arrive.
+        self.state.alerts = crate::state::merge_watch_layer(Vec::new(), &self.state.all_alerts);
         // Live AI trends belong to one radar; do not compare cells across a
         // site switch. Keep the visible feed as history.
         self.live_ai.reset_for_site(id);
@@ -2016,12 +2013,17 @@ impl StormApp {
                     }
                 }
                 DataMsg::Alerts(mut a) => {
-                    // Zone-based watches arrive with county zone URLs, not a
-                    // storm polygon. Fill them from the bundled county set so
-                    // the map draws the county grid immediately.
-                    crate::geodata::enrich_zone_warnings(&mut a, false);
+                    // Zone-based alerts arrive with NWS zone URLs, not a storm
+                    // polygon. Fill them from the bundled county/forecast/fire
+                    // zone set so the map draws each shaded zone immediately.
+                    crate::geodata::enrich_zone_warnings(&mut a);
+                    // Marine-zone alerts (Small Craft Advisory, Gale/Storm
+                    // Watch, …) stay in the browser but are not drawn on the
+                    // land map: their huge offshore zone grids are the long
+                    // white lines over the ocean.
+                    a.retain(|w| !w.is_marine());
                     self.state.alerts_slow = a;
-                    self.state.alerts = crate::state::merge_watches(
+                    self.state.alerts = crate::state::merge_watch_layer(
                         crate::state::merge_alerts(
                             &self.state.alerts_slow,
                             &self.state.alerts_fast,
@@ -2035,9 +2037,10 @@ impl StormApp {
                 DataMsg::Reports(v) => self.state.lsrs = v,
                 DataMsg::Mcds(v) => self.state.mcds = v,
                 DataMsg::AlertsFast(mut a) => {
-                    crate::geodata::enrich_zone_warnings(&mut a, false);
+                    crate::geodata::enrich_zone_warnings(&mut a);
+                    a.retain(|w| !w.is_marine());
                     self.state.alerts_fast = a;
-                    self.state.alerts = crate::state::merge_watches(
+                    self.state.alerts = crate::state::merge_watch_layer(
                         crate::state::merge_alerts(
                             &self.state.alerts_slow,
                             &self.state.alerts_fast,
@@ -2133,13 +2136,16 @@ impl StormApp {
                     }
                 }
                 DataMsg::AllAlerts(mut a) => {
-                    // The browser lists every watch nationwide; only those
-                    // need geometry for the map merge, so keep this cheap.
-                    crate::geodata::enrich_zone_warnings(&mut a, true);
+                    // Fill every zone alert from the bundled zone set: the
+                    // watches and advisories (including Winter Weather
+                    // Advisories) share the national watch layer on the map,
+                    // and the browser's row click needs their polygons too.
+                    crate::geodata::enrich_zone_warnings(&mut a);
                     self.state.all_alerts = a;
-                    // Pick up watches the site-radius list missed right away,
-                    // so every pane draws the same national watch boxes.
-                    self.state.alerts = crate::state::merge_watches(
+                    // Pick up watches and advisories the site-radius list
+                    // missed right away, so every pane draws the same
+                    // national watch/advisory boxes.
+                    self.state.alerts = crate::state::merge_watch_layer(
                         crate::state::merge_alerts(
                             &self.state.alerts_slow,
                             &self.state.alerts_fast,

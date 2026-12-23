@@ -81,7 +81,7 @@ pub fn show_pane(ui: &mut egui::Ui, app: &mut StormApp, rect: Rect) {
     );
     // Long-press toggles the chrome-free fullscreen (map) view.
     crate::ui::long_press_toggle_fullscreen(ui.ctx(), app, &resp);
-    let scale = app.sidebar_scale.max(1.0);
+    let scale = app.sidebar_scale.max(0.5);
     let center_text = |msg: &str| {
         ui.painter_at(rect).text(
             rect.center(),

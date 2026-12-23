@@ -5,11 +5,20 @@ use crate::app::{DataCmd, StormApp};
 use crate::state::{AppState, LoopState, Mode};
 
 pub fn timeline(ui: &mut egui::Ui, app: &mut StormApp) {
+    // The bottom bar follows the same effective UI scale as the rest of the
+    // chrome (automatic HiDPI scale × the Settings UI-scale slider). On
+    // Android keep the slider as a plain multiplier over its touch baseline.
+    let scale = if cfg!(target_os = "android") {
+        crate::state::sanitize_ui_scale(app.state.ui_scale)
+    } else {
+        app.sidebar_scale.max(crate::state::UI_SCALE_MIN)
+    };
+    crate::ui::apply_text_scale(ui, scale);
     // FutureCast is a mode, not a second scrubber under the radar ring: the
     // live sweep is hidden while it is on, so the bottom panel becomes the
     // forecast loop's own timeline.
     if app.state.show_futurecast {
-        futurecast_timeline(ui, app);
+        futurecast_timeline(ui, app, scale);
         return;
     }
 
@@ -21,8 +30,8 @@ pub fn timeline(ui: &mut egui::Ui, app: &mut StormApp) {
         let label = if playing { "Pause" } else { "Play" };
         let play = if cfg!(target_os = "android") {
             ui.add(
-                egui::Button::new(egui::RichText::new(label).size(16.0).strong())
-                    .min_size(egui::vec2(76.0, 40.0)),
+                egui::Button::new(egui::RichText::new(label).size(16.0 * scale).strong())
+                    .min_size(egui::vec2(76.0 * scale, 40.0 * scale)),
             )
         } else {
             ui.button(label)
@@ -42,13 +51,16 @@ pub fn timeline(ui: &mut egui::Ui, app: &mut StormApp) {
             }
         }
         let last2 = if cfg!(target_os = "android") {
-            ui.add(egui::Button::new("Last 2hr").min_size(egui::vec2(84.0, 40.0)))
+            ui.add(
+                egui::Button::new("Recent loop").min_size(egui::vec2(84.0 * scale, 40.0 * scale)),
+            )
         } else {
-            ui.button("Last 2hr")
+            ui.button("Recent loop")
         };
         if last2
             .on_hover_text(
-                "Download and loop the last 2 hours of radar scans instead of only the cached loop",
+                "Download the newest scans into the memory-capped loop instead of \
+                 only the cached loop",
             )
             .clicked()
         {
@@ -58,7 +70,8 @@ pub fn timeline(ui: &mut egui::Ui, app: &mut StormApp) {
         {
             let on = app.state.dbz_crosshair;
             let label = if on { "dBZ ON" } else { "dBZ" };
-            let button = ui.add(egui::Button::new(label).min_size(egui::vec2(68.0, 32.0)));
+            let button =
+                ui.add(egui::Button::new(label).min_size(egui::vec2(68.0 * scale, 32.0 * scale)));
             if button
                 .on_hover_text("Drag the map to inspect reflectivity with the dBZ crosshair")
                 .clicked()
@@ -96,7 +109,10 @@ pub fn timeline(ui: &mut egui::Ui, app: &mut StormApp) {
             // row. Right-align it in the remaining width without forcing a
             // new wrapped row.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(time).size(26.0).strong()).truncate());
+                ui.add(
+                    egui::Label::new(egui::RichText::new(time).size(26.0 * scale).strong())
+                        .truncate(),
+                );
             });
         } else {
             ui.label(time);
@@ -114,7 +130,7 @@ pub fn timeline(ui: &mut egui::Ui, app: &mut StormApp) {
         32.0
     } else {
         18.0
-    };
+    } * scale;
     // Use the panel's full width, not the space left over after the wrapped
     // control row: on a phone that leftover can be a sliver, which made the
     // strip a few dozen pixels wide and impossible to scrub.
@@ -141,9 +157,9 @@ pub fn timeline(ui: &mut egui::Ui, app: &mut StormApp) {
             egui::vec2(
                 (slot * 0.5).max(2.0),
                 if selected {
-                    height - 4.0
+                    height - 4.0 * scale
                 } else {
-                    height - 10.0
+                    height - 10.0 * scale
                 },
             ),
         );
@@ -196,9 +212,9 @@ pub fn timeline(ui: &mut egui::Ui, app: &mut StormApp) {
 /// FutureCast's bottom panel: model run + valid time, play/pause, and an
 /// hourly strip. Frames arrive progressively; missing slots stay dark but
 /// clickable (the strip says "loading" for them).
-fn futurecast_timeline(ui: &mut egui::Ui, app: &mut StormApp) {
+fn futurecast_timeline(ui: &mut egui::Ui, app: &mut StormApp, scale: f32) {
     let cyan = egui::Color32::from_rgb(120, 215, 255);
-    ui.spacing_mut().item_spacing.y = 2.0;
+    ui.spacing_mut().item_spacing.y = 2.0 * scale;
 
     // Unsupported sites (Alaska/Hawaii) never get a run.
     let supported = radar_core::sites::site(&app.state.site_id)
@@ -253,8 +269,10 @@ fn futurecast_timeline(ui: &mut egui::Ui, app: &mut StormApp) {
         let play_label = if playing { "Pause" } else { "Play" };
         let play = if cfg!(target_os = "android") {
             ui.add(
-                egui::Button::new(egui::RichText::new(play_label).size(16.0).strong())
-                    .min_size(egui::vec2(76.0, 40.0)),
+                egui::Button::new(
+                    egui::RichText::new(play_label).size(16.0 * scale).strong(),
+                )
+                .min_size(egui::vec2(76.0 * scale, 40.0 * scale)),
             )
         } else {
             ui.button(play_label)
@@ -301,7 +319,7 @@ fn futurecast_timeline(ui: &mut egui::Ui, app: &mut StormApp) {
             // The 18/48 mode switch and the type/reflectivity colour toggle
             // only appear once the current run is fully in hand; during
             // loading the spinner owns this row.
-            if futurecast_horizon_button(ui, extended).clicked() {
+            if futurecast_horizon_button(ui, extended, scale).clicked() {
                 app.toggle_futurecast_horizon();
             }
             let type_label = if app.state.futurecast_precip_type {
@@ -312,7 +330,10 @@ fn futurecast_timeline(ui: &mut egui::Ui, app: &mut StormApp) {
                 "refl"
             };
             let type_button = if cfg!(target_os = "android") {
-                ui.add(egui::Button::new(type_label).min_size(egui::vec2(52.0, 38.0)))
+                ui.add(
+                    egui::Button::new(type_label)
+                        .min_size(egui::vec2(52.0 * scale, 38.0 * scale)),
+                )
             } else {
                 ui.button(type_label)
             };
@@ -337,7 +358,7 @@ fn futurecast_timeline(ui: &mut egui::Ui, app: &mut StormApp) {
         56.0
     } else {
         18.0
-    };
+    } * scale;
     let strip_width = ui.max_rect().width();
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(strip_width, height),
@@ -363,11 +384,11 @@ fn futurecast_timeline(ui: &mut egui::Ui, app: &mut StormApp) {
             egui::vec2(
                 (slot * 0.55).max(2.0),
                 if is_selected {
-                    height - 4.0
+                    height - 4.0 * scale
                 } else if is_loaded {
-                    height - 9.0
+                    height - 9.0 * scale
                 } else {
-                    height - 14.0
+                    height - 14.0 * scale
                 },
             ),
         );
@@ -403,7 +424,7 @@ fn futurecast_timeline(ui: &mut egui::Ui, app: &mut StormApp) {
 
 /// The 18/48-hour switch is a primary mode control on the phone, so it gets
 /// a larger target than the transport buttons.
-fn futurecast_horizon_button(ui: &mut egui::Ui, extended: bool) -> egui::Response {
+fn futurecast_horizon_button(ui: &mut egui::Ui, extended: bool, scale: f32) -> egui::Response {
     let label = if cfg!(target_os = "android") {
         if extended { "18 HR" } else { "48 HR" }
     } else {
@@ -411,8 +432,8 @@ fn futurecast_horizon_button(ui: &mut egui::Ui, extended: bool) -> egui::Respons
     };
     let response = if cfg!(target_os = "android") {
         ui.add(
-            egui::Button::new(egui::RichText::new(label).size(15.0).strong())
-                .min_size(egui::vec2(82.0, 38.0)),
+            egui::Button::new(egui::RichText::new(label).size(15.0 * scale).strong())
+                .min_size(egui::vec2(82.0 * scale, 38.0 * scale)),
         )
     } else {
         // Desktop/Windows: same stock size as the Play/Pause button.

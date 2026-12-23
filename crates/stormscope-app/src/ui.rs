@@ -45,7 +45,7 @@ pub(super) fn big_text_scale(app: &StormApp) -> f32 {
     if cfg!(target_os = "android") {
         (app.sidebar_scale * 1.45).clamp(1.4, 1.75)
     } else {
-        app.sidebar_scale.max(1.0)
+        app.sidebar_scale.max(0.5)
     }
 }
 
@@ -464,7 +464,7 @@ fn startup_loading_overlay(ctx: &egui::Context, app: &mut StormApp) {
         return;
     }
 
-    let scale = app.sidebar_scale.max(1.0);
+    let scale = app.sidebar_scale.max(0.5);
     let p = app.state.load_progress.clone();
     let finished = p.as_ref().is_some_and(|p| p.total > 0 && p.done >= p.total);
     let title = if finished {
@@ -535,7 +535,7 @@ fn forecast_pick_hint(ctx: &egui::Context, app: &mut StormApp, middle: egui::Rec
     if !app.state.forecast_pick_mode {
         return;
     }
-    let scale = app.sidebar_scale.max(1.0);
+    let scale = app.sidebar_scale.max(0.5);
     let top = middle.min.y - ctx.content_rect().min.y + 12.0 * scale;
     let mut cancel = false;
     egui::Area::new(egui::Id::new("stormscope.forecast_pick_hint"))
@@ -609,7 +609,7 @@ pub(crate) fn secondary_analysis_windows(
 /// split divider is a drag strip between the two panes.
 fn central_panes(ui: &mut egui::Ui, app: &mut StormApp) {
     let full = ui.available_rect_before_wrap();
-    let scale = app.sidebar_scale.max(1.0);
+    let scale = app.sidebar_scale.max(0.5);
     let chip_y = |rect: egui::Rect| rect.min.y + 8.0 * scale;
 
     if !app.state.view3d_open && radar_panes::show(ui, app) {
@@ -1040,7 +1040,7 @@ fn pane_chip_bottom(
     label: &str,
     scale: f32,
 ) -> egui::Response {
-    let font = chip_font_size(ui);
+    let font = chip_font_size(ui) * scale;
     let galley = chip_galley(ui, label, font);
     let size = galley.size() + chip_padding() * scale;
     let rect = egui::Rect::from_min_size(
@@ -1059,7 +1059,7 @@ fn pane_chip_bottom_centered(
     label: &str,
     scale: f32,
 ) -> egui::Response {
-    let font = chip_font_size(ui);
+    let font = chip_font_size(ui) * scale;
     let galley = chip_galley(ui, label, font);
     let size = galley.size() + chip_padding() * scale;
     let rect =
@@ -1481,7 +1481,7 @@ fn product_help_window(ctx: &egui::Context, app: &mut StormApp) {
     if !app.state.product_help_open {
         return;
     }
-    let scale = app.sidebar_scale.max(1.0);
+    let scale = app.sidebar_scale.max(0.5);
     let size = popup_size(ctx, scale, 560.0, 660.0);
     let mut open = true;
     egui::Window::new("Products — what they show")
@@ -1611,14 +1611,14 @@ fn map_controls_window(
         return;
     }
     let product_before = app.state.moment;
-    let scale = app.sidebar_scale.max(1.0);
+    let scale = app.sidebar_scale.max(0.5);
     let desktop = !cfg!(target_os = "android");
     // The controls window is a vertical stack. Keep text/UI the same scale as
     // pane 1 across all panes.
     let ui_scale = if desktop {
-        (scale * 0.82).max(1.0)
+        (scale * 0.82).max(0.5)
     } else {
-        popup_content_scale(ctx, (scale * 1.3).max(1.3))
+        popup_content_scale(ctx, scale * 1.3)
     };
     // Phone: use almost the whole map pane, leaving the status/timeline bars
     // visible. This is intentionally not an immersive fullscreen window.
@@ -2921,7 +2921,7 @@ fn view3d_controls_window(ctx: &egui::Context, app: &mut StormApp) {
     if !app.state.view3d_controls_open || !app.state.view3d_open {
         return;
     }
-    let scale = app.sidebar_scale.max(1.0);
+    let scale = app.sidebar_scale.max(0.5);
     let size = egui::vec2(330.0 * scale, 470.0 * scale);
     let mut open = true;
     egui::Window::new("3D controls")
@@ -3300,7 +3300,7 @@ fn chip_galley(ui: &egui::Ui, label: &str, font: f32) -> std::sync::Arc<egui::Ga
 }
 
 fn pane_chip(ui: &mut egui::Ui, right_top: egui::Pos2, label: &str, scale: f32) -> egui::Response {
-    let font = chip_font_size(ui);
+    let font = chip_font_size(ui) * scale;
     let galley = chip_galley(ui, label, font);
     let size = galley.size() + chip_padding() * scale;
     let rect = egui::Rect::from_min_size(egui::pos2(right_top.x - size.x, right_top.y), size);
@@ -3357,7 +3357,7 @@ pub(crate) fn popup_content_scale(ctx: &egui::Context, scale: f32) -> f32 {
 /// a panel/window's root Ui each frame (a fresh style copy per frame, so
 /// sizes never compound). Combo/menu popups live in their own layers and
 /// keep context style.
-pub(super) fn apply_text_scale(ui: &mut egui::Ui, scale: f32) {
+pub(crate) fn apply_text_scale(ui: &mut egui::Ui, scale: f32) {
     if (scale - 1.0).abs() < 0.01 {
         return;
     }
@@ -3438,13 +3438,18 @@ fn sidebar_overlay(ctx: &egui::Context, app: &mut StormApp, middle: egui::Rect) 
             i.viewport().native_pixels_per_point,
         )
     });
-    let scale = hidpi_text_scale(mon_h, nppp, ppp, middle.height());
+    let auto_scale = hidpi_text_scale(mon_h, nppp, ppp, middle.height());
+    // The Settings slider (persisted in site.json) multiplies the automatic
+    // HiDPI scale for the whole chrome — sidebar, popups, map buttons/chips
+    // and the bottom timeline bar.
+    let scale = (auto_scale * crate::state::sanitize_ui_scale(app.state.ui_scale))
+        .clamp(crate::state::UI_SCALE_MIN, 4.0);
     app.sidebar_scale = scale;
     // The phone sidebar is the Settings page; the desktop-sized type is hard
     // to read and tap. Keep the base scale for popups, but enlarge the drawer
     // itself on Android.
     let ui_scale = if cfg!(target_os = "android") {
-        popup_content_scale(ctx, (scale * 1.5).max(1.5))
+        popup_content_scale(ctx, scale * 1.5)
     } else {
         scale
     };
@@ -3640,14 +3645,11 @@ fn sidebar_header(ui: &mut egui::Ui, app: &mut StormApp) {
             .small(),
         );
     }
-    if app.sidebar_scale > 1.01 {
+    if (app.sidebar_scale - 1.0).abs() > 0.01 {
         ui.label(
-            egui::RichText::new(format!(
-                "high-res display · sidebar ×{:.2}",
-                app.sidebar_scale
-            ))
-            .weak()
-            .small(),
+            egui::RichText::new(format!("UI scale ×{:.2}", app.sidebar_scale))
+                .weak()
+                .small(),
         );
     }
 }
@@ -4626,6 +4628,32 @@ fn settings_body(ui: &mut egui::Ui, app: &mut StormApp) {
         app.state.radar_sweep_animation = sweep_animate;
         app.state.persist_pane_defaults();
     }
+    ui.add_space(8.0);
+    ui.separator();
+    ui.label(egui::RichText::new("UI scale").strong());
+    let mut ui_scale = crate::state::sanitize_ui_scale(app.state.ui_scale);
+    if ui
+        .add(
+            egui::Slider::new(
+                &mut ui_scale,
+                crate::state::UI_SCALE_MIN..=crate::state::UI_SCALE_MAX,
+            )
+            .step_by(crate::state::UI_SCALE_STEP as f64)
+            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+        )
+        .on_hover_text(
+            "Scales the buttons, map chips and bottom timeline bar. Saved automatically.",
+        )
+        .changed()
+    {
+        app.state.ui_scale = crate::state::sanitize_ui_scale(ui_scale);
+        app.state.persist_pane_defaults();
+    }
+    ui.label(
+        egui::RichText::new("buttons, chips and bottom bar")
+            .weak()
+            .small(),
+    );
 }
 
 /// The Archive popup (opened from Settings): day + time-of-day pickers, the
@@ -4637,7 +4665,7 @@ fn archive_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) {
     }
     // Feedback stays fresh while a load streams in.
     ctx.request_repaint_after(std::time::Duration::from_millis(400));
-    let scale = app.sidebar_scale.max(1.0);
+    let scale = app.sidebar_scale.max(0.5);
     let fill = cfg!(target_os = "android");
     let size = popup_size(ctx, scale, 560.0, 520.0);
     let mut open = app.state.archive_popup_open;
@@ -4750,8 +4778,8 @@ fn archive_window(ctx: &egui::Context, app: &mut StormApp, area: egui::Rect) {
             }
         });
         if ui
-            .button("⟳ Loop last hour")
-            .on_hover_text("Load the newest hour of scans and loop them")
+            .button("⟳ Loop recent scans")
+            .on_hover_text("Load the newest scans into the loop (memory-capped)")
             .clicked()
         {
             app.state.mode = Mode::Archive;
@@ -4824,18 +4852,19 @@ fn last_two_hours_confirm(ctx: &egui::Context, app: &mut StormApp) {
         .backdrop_color(egui::Color32::from_black_alpha(150))
         .show(ctx, |ui| {
             ui.set_max_width(440.0);
-            ui.heading("Download the last 2 hours?");
+            ui.heading("Download the recent loop?");
             ui.add_space(6.0);
             ui.label(
-                "This downloads and loops the previous two hours of radar for \
-                 every pane. It can use a significant amount of mobile data.",
+                "This downloads the newest radar scans for every pane and loops \
+                 them. The loop keeps only a few scans resident so RAM stays \
+                 bounded, and downloading uses mobile data.",
             );
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if ui.button("Cancel").clicked() {
                     dismissed = true;
                 }
-                if ui.add(egui::Button::new("Download last 2hr")).clicked() {
+                if ui.add(egui::Button::new("Download")).clicked() {
                     accepted = true;
                 }
             });
